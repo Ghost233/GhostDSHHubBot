@@ -1102,21 +1102,32 @@ export class Router {
     if (!parent) return { reason: 'topic-mismatch' }
     const topic = trigger.source.workspaceFeishu
     if (trigger.policy?.reason === 'incomplete-content') return { reason: 'incomplete-content' }
-    const reference = trigger.source.feishuReference
-    if (!reference || reference.messageKey !== topic.botId + '|' + reference.messageId) return { reason: 'unverified-reference' }
+    const { feishuReference: reference, feishuDivisionAddress: address } = trigger.source
+    if (reference && reference.messageKey !== topic.botId + '|' + reference.messageId) return { reason: 'unverified-reference' }
+    const useAddress = address && (!reference || reference.messageId === topic.rootId)
+    if (!useAddress && !reference) return { reason: 'unverified-reference' }
+    const addressedDivision = useAddress ? this.tasks.getTicket(address.divisionId) : undefined
+    if (useAddress && this.#divisionParent(addressedDivision)?.id !== parent.id) return { reason: 'division-mismatch' }
+    if (useAddress && addressedDivision.round !== address.round) return { reason: 'stale-round' }
+    const reportMatch = useAddress ? `json_extract(value, '$.divisionId') = ?
+          AND json_extract(value, '$.round') = ? AND json_extract(value, '$.decision') = ?` :
+      `(json_extract(value, '$.receipt.messageKey') = ?
+          OR EXISTS (SELECT 1 FROM json_each(outbox.value, '$.receipt.messageIds') WHERE json_each.value = ?))`
+    const reportArgs = useAddress ? [address.divisionId, address.round, addressedDivision.verdict?.decision ?? null]
+      : [reference.messageKey, reference.messageId]
     const matches = this.store.db.prepare(`SELECT value FROM outbox
       WHERE json_extract(value, '$.kind') = 'feishu-round-report'
         AND json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.triggerId') = ?
         AND json_extract(value, '$.ownerId') = ? AND json_extract(value, '$.to') = ?
         AND json_extract(value, '$.state') = 'sent' AND json_extract(value, '$.deliveryStatus') = 'sent'
         AND json_extract(value, '$.receipt.status') = 'confirmed'
-        AND (json_extract(value, '$.receipt.messageKey') = ?
-          OR EXISTS (SELECT 1 FROM json_each(outbox.value, '$.receipt.messageIds') WHERE json_each.value = ?))
-      LIMIT 2`).all(parent.id, root.id, owner.id, 'feishu:chat:' + root.source.chatId, reference.messageKey, reference.messageId)
+        AND ${reportMatch}
+      LIMIT 2`).all(parent.id, root.id, owner.id, 'feishu:chat:' + root.source.chatId, ...reportArgs)
     if (matches.length !== 1) return { reason: 'unverified-reference' }
     const row = JSON.parse(String(matches[0].value))
     const report = { id: row.id, divisionId: row.divisionId, round: row.round, resultVersion: row.resultVersion }
     if (!row.divisionId || !Number.isSafeInteger(row.round)) return { report, reason: 'parent-summary' }
+    if (address && (address.divisionId !== row.divisionId || address.round !== row.round)) return { report, reason: 'division-mismatch' }
     const division = this.tasks.getTicket(row.divisionId)
     if (this.#divisionParent(division)?.id !== parent.id) return { report, reason: 'division-mismatch' }
     if (division.round !== row.round) return { report, reason: 'stale-round' }
@@ -1137,7 +1148,7 @@ export class Router {
       this.#updateTrigger({ ...live, feishuFollowup: { ...live.feishuFollowup, state: 'needs-clarification', reason } })
       this.#feishuControlReply(live, 'out-workspace-followup-clarify-' + live.id,
         reason === 'incomplete-content' ? '请在本原话题重新回复当前分工摘要，并用纯文本补充。飞书没有返回完整的卡片或转发内容。'
-          : '请在本原话题引用要补充的分工的当前轮次摘要。现有引用无法核实到唯一的当前分工。', live.ticketId)
+          : '请在本原话题引用当前分工摘要，或发送「补充分工 <分工编号> <当前轮次> <补充内容>」。', live.ticketId)
     })
   }
 
@@ -2330,6 +2341,7 @@ export class Router {
       if (this.#divisionParent(division)?.id !== parent.id) return
       version = { divisionId: division.id, round: verdict.round, decision: verdict.decision, verdictVersion: record.id }
       body = '父工单 ' + parent.id + ' · 分工验收\n' + line(division, verdict.round, verdict)
+        + '\n话题内补充：补充分工 ' + division.id + ' ' + verdict.round + ' 你的补充内容'
     } else {
       if (parent.stage !== 'done' || parent.resultVersion !== record.resultVersion || record.ticketId !== parent.id) return
       version = { resultVersion: record.resultVersion }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-hub-bot",
-  "version": "0.77.0",
+  "version": "7.7.1",
   "private": true,
   "description": "Hub Bot: an L1 router and DSH workspace owners, with Feishu and GitHub sources, persistent tasks, and native-session support.",
   "license": "MIT",

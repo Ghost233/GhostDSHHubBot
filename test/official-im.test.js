@@ -847,6 +847,62 @@ test('an unmentioned reply to a confirmed current report is organized by its L2 
   } finally { f.cleanup() }
 })
 
+test('an unmentioned reply anchored to the topic root reaches only the explicit current confirmed division', async () => {
+  const f = workspaceImFixture({ withRepositories: true })
+  try {
+    const { owner, root, parent, report, review, reply } = await boundReportFixture(f)
+    const [a, b] = parent.divisions
+    const reportA = await report(a, 'needs-decision')
+    await report(b, 'pass')
+    const platformQuote = root.message.referrer.messageId
+    const text = `补充分工 ${b.id} 1 核对 B 仓的验收记录。\n保留这行原文。`
+    const event = reply({ id: 'om_root_reply_explicit_b', platformQuote, text, mentioned: false })
+    // Feishu's web topic replies retain the topic root as parent_id, even when the user clicks a division card.
+    assert.equal((await f.inbound(event)).kind, 'handled')
+    f.restart()
+    assert.equal((await f.inbound(event)).kind, 'handled')
+    await f.router.tick()
+
+    const [intake, ...duplicates] = f.prompts.filter(row => row.text.includes('[hub-bot 飞书分工补充]'))
+    assert.ok(intake, 'the explicit address should reach the registered L2')
+    assert.deepEqual(duplicates, [])
+    const [followup] = f.detail(parent.ticketId).feishuReport.followups
+    assert.equal(followup.reference.messageId, platformQuote, 'keep the actual platform parent for audit')
+    assert.equal(followup.target.divisionId, b.id)
+    assert.equal(followup.target.round, 1)
+    assert.equal(followup.message, text)
+    await f.toolSession(owner, intake).execute('submit_feishu_followup', { triggerRef: followup.triggerId, summary: '核对 B 仓验收记录' })
+    f.restart()
+    await f.router.tick()
+    await f.deliver()
+    const deliveries = f.prompts.filter(row => row.text.includes('[hub-bot 飞书原分工补充]'))
+    assert.deepEqual(deliveries.map(row => row.sessionId), [b.sessionId])
+    assert.ok(deliveries[0].text.includes(JSON.stringify(text)))
+    assert.equal(f.detail(parent.ticketId).feishuReport.followups[0].state, 'sent')
+    assert.ok(f.sent.some(row => row.body.includes('已排入原 DSH 分工会话') && row.options.thread === root.message.thread.id))
+    assert.match(f.sent.find(row => row.body.includes(b.id) && row.body.includes('分工验收')).body,
+      new RegExp(`补充分工 ${b.id} 1`))
+
+    await review(a, 'return')
+    const aNew = reply({ id: 'om_explicit_old_round', platformQuote, text: `补充分工 ${a.id} 1 旧轮次。`, mentioned: false })
+    const foreign = reply({ id: 'om_explicit_wrong_division', platformQuote, text: '补充分工 tsk-foreign 1 其他分工。', mentioned: false })
+    const conflicting = reply({ id: 'om_explicit_foreign_quote', platformQuote: reportA.receipt.messageIds[0], text, mentioned: false })
+    const plain = reply({ id: 'om_root_reply_no_target', platformQuote, text: '仅发补充，没有选择分工。', mentioned: false })
+    const forward = reply({ id: 'om_forward_with_explicit_address', platformQuote, text, mentioned: false })
+    forward.message.content.children = [{ type: 'forward', attrs: { id: 'om_forward_with_explicit_address' }, children: [] }]
+    const wrongGroup = reply({ id: 'om_explicit_wrong_group', group: 'beta', platformQuote, text, mentioned: false })
+    assert.equal((await f.inbound(wrongGroup)).kind, 'ignored')
+    for (const candidate of [aNew, foreign, conflicting, plain, forward]) assert.equal((await f.inbound(candidate)).kind, 'handled')
+    await f.router.tick()
+    const followups = f.detail(parent.ticketId).feishuReport.followups.slice(1)
+    assert.deepEqual(followups.map(row => row.reason), [
+      'stale-round', 'division-mismatch', 'division-mismatch', 'unverified-reference', 'incomplete-content',
+    ])
+    assert.ok(followups.every(row => row.state === 'needs-clarification'))
+    assert.equal(f.prompts.filter(row => row.text.includes('[hub-bot 飞书原分工补充]')).length, 1)
+  } finally { f.cleanup() }
+})
+
 test('Feishu follow-up clarifies unmatched or stale references, and refuses a target that changes after L2 queues it', async () => {
   const f = workspaceImFixture({ withRepositories: true })
   try {

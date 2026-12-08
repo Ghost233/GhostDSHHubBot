@@ -302,6 +302,10 @@ async function handleWorkspaceFeishu(event, config, router, im, platformId) {
   if ((!content.complete && !reportFollowup) || recheck() !== binding) return ignored
   const text = content.complete ? content.text ?? message.text : '[飞书消息未能完整读回]'
   if (typeof text !== 'string' || !text.trim()) return ignored
+  const divisionAddress = reportFollowup && content.complete && message.content?.type === 'message'
+    && !contains(message.content, node => !['message', 'p', 'text'].includes(node.type))
+    && /^补充分工[ \t]+(tsk-[a-z0-9-]+)[ \t]+([1-9][0-9]*)[ \t]+(?=\S)/u.exec(text.trimStart())
+  const divisionRound = divisionAddress && Number(divisionAddress[2])
   const at = new Date().toISOString()
   const messageId = id.slice('feishu-'.length)
   const addressing = message.addressed ? 'mention' : 'thread'
@@ -310,6 +314,7 @@ async function handleWorkspaceFeishu(event, config, router, im, platformId) {
       chatId: JSON.stringify([message.chat.key, topic.threadId]), messageId, imMessageKey: message.key, imSourceId: source.id,
       ...((reportFollowup || topicDiscussion) && { platformMessageId: platformId }),
       ...(reportFollowup && { feishuReference }),
+      ...(Number.isSafeInteger(divisionRound) && { feishuDivisionAddress: { divisionId: divisionAddress[1], round: divisionRound } }),
       workspaceFeishu: { ...binding, ...topic, rootTriggerId, ...(rootReferrer && { purpose, rootReferrer }) } },
     authorization: { actor: message.sender.id, source: 'feishu', addressing, messageId, at },
     policy: { addressing, chatType: message.chat.ref.type, privateChat: false, allowed: true,
