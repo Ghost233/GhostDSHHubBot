@@ -2,7 +2,7 @@
  * The ticket lifecycle: the full 等待状态 model (spec「状态模型」+ issue #66).
  *
  * Every task has exactly ONE stage at any moment, decided by "what is it waiting for" (spec: 状态驱动).
- * The eight waiting stages plus terminal done:
+ * The waiting stages plus terminal done:
  *
  *   idle            待触发      ticket stored, first injection not yet delivered (先存后做)
  *   queued          排队中      no free execution slot (wired when execution slots land; matrix-ready)
@@ -10,6 +10,7 @@
  *   person/answer   等您回复    the owner asked the user a question
  *   person/confirm  等您确认    waiting on a route/fork confirmation
  *   person/review   等您验收    work reported, result awaits acceptance (the acceptance gate)
+ *   external/ci     等待 CI     a topic yielded until the exact CI run finishes
  *   blocked         被卡住      the owner escalated — it cannot continue alone
  *   failed          失败        execution failed (non-transient)
  *   done            完成        terminal
@@ -23,10 +24,10 @@
  */
 
 /** The stages of the full lifecycle (spec #66). */
-// 九态模型。person/confirm 的生产者是确认流程（#69：fork_session 等重操作确认），queued 的生产者是执行槽
+// person/confirm 的生产者是确认流程（#69：fork_session 等重操作确认），queued 的生产者是执行槽
 // 并发（#72：同 owner working 数达上限时新票排队，槽空出 FIFO 提升，人的跟进走专用槽立即提升）——两个
 // 阶段均有真实代码路径驱动，转换规则在 TRANSITIONS 就位。
-export const STAGES = ['idle', 'queued', 'working', 'person/answer', 'person/confirm', 'person/review', 'blocked', 'failed', 'done']
+export const STAGES = ['idle', 'queued', 'working', 'person/answer', 'person/confirm', 'person/review', 'external/ci', 'blocked', 'failed', 'done']
 
 /** The verbatim user-facing reading of each stage (spec: 状态摘要是对状态的朗读）. */
 export const STAGE_TEXT = {
@@ -36,6 +37,7 @@ export const STAGE_TEXT = {
   'person/answer': '等您回复',
   'person/confirm': '等您确认',
   'person/review': '等您验收',
+  'external/ci': '等待 CI',
   'blocked': '被卡住',
   'failed': '失败',
   'done': '完成',
@@ -55,6 +57,7 @@ export const TRANSITIONS = {
   'person/answer': ['working', 'blocked', 'failed'],
   'person/confirm': ['working', 'done', 'blocked', 'failed'],
   'person/review': ['working', 'done'],
+  'external/ci': [],
   'blocked': ['working', 'failed'],
   'failed': ['working'],
   'done': [],
@@ -104,11 +107,50 @@ export function translateTaskError(error, wrap) {
 
 /** True when a stage transition is legal in the lifecycle. */
 const BACKGROUND_NO_RESULT = 'background-no-result'
+const TOPIC_REOPEN = 'explicit-topic-follow-up'
+const TOPIC_CONTINUATION = 'topic-continuation'
+const TOPIC_CI_WAIT = 'topic-ci-wait'
+const TOPIC_TAKEOVER = 'explicit-topic-takeover'
 
-export function canTransition(from, to, { background, reason } = {}) {
+export function canTransition(from, to, { background, mechanism, reason } = {}) {
   const stage = normalizeStage(from)
   if (reason === BACKGROUND_NO_RESULT) return Boolean(background && stage === 'working' && to === 'done')
+  if (reason === TOPIC_REOPEN) return mechanism === 'topic-analysis' && stage === 'done' && to === 'idle'
+  if (reason === TOPIC_CONTINUATION) return mechanism === 'topic-analysis' && ['person/answer', 'external/ci'].includes(stage) && to === 'queued'
+  if (reason === TOPIC_CI_WAIT) return mechanism === 'topic-analysis' && stage === 'working' && to === 'external/ci'
+  if (reason === TOPIC_TAKEOVER) return mechanism === 'topic-analysis'
+    && ['idle', 'queued', 'working', 'person/answer', 'external/ci', 'blocked'].includes(stage) && to === 'queued'
   return (TRANSITIONS[stage] ?? []).includes(to)
+}
+
+/** Direct native work has its own admission receipts and never occupies the automatic owner queue. */
+export function isCrossRepoTask(ticket) {
+  return ticket.mechanism === 'cross-repo' || ticket.mechanism === 'workspace-division'
+}
+
+export function crossRepoSummaryKey(parent) {
+  return 'cross-repo-summary-' + parent.id + '-' + parent.resultVersion
+}
+
+/** A parent lists only its own current division facts. Directory and request keys stay in storage. */
+export function readDivisions(store, parent) {
+  const get = store.db.prepare('SELECT value FROM ticket WHERE id = ?')
+  return parent.divisionIds.flatMap(id => {
+    const raw = get.get(id)
+    const ticket = raw && JSON.parse(String(raw.value))
+    if (ticket?.parentTicketId !== parent.id || ticket.owner !== parent.owner) return []
+    return [{
+      id, repository: ticket.repository, assignment: ticket.assignment, deliverable: ticket.deliverable,
+      acceptance: ticket.acceptance, round: ticket.round, stage: normalizeStage(ticket.stage),
+      state: ticket.lastDelivery?.state ?? (ticket.stage === 'failed' ? 'failed' : 'queued'),
+      ...(ticket.workerSession && { sessionId: ticket.workerSession.sessionId }),
+      ...(ticket.failed && { reason: ticket.failed.reason }),
+      ...(ticket.escalated && { reason: ticket.escalated.reason }),
+      ...(ticket.report && { report: ticket.report }),
+      ...(ticket.verdict && { verdict: ticket.verdict }),
+      updatedAt: ticket.updatedAt,
+    }]
+  })
 }
 
 /** Legacy rows from the minimal loop (#65) read as their full-model stage. */
@@ -147,7 +189,7 @@ export class TaskBoard {
   /** Applies one guarded transition, recording it on the ticket's audit trail. */
   #transition(ticketId, to, by, reason) {
     const ticket = this.#mustGet(ticketId)
-    if (!canTransition(ticket.stage, to, { background: ticket.background, reason })) {
+    if (!canTransition(ticket.stage, to, { background: ticket.background, mechanism: ticket.mechanism, reason })) {
       throw new TaskError('illegal-transition', 'ticket ' + ticketId + ': cannot move ' + ticket.stage + ' → ' + to)
     }
     const at = this.now()
@@ -184,7 +226,7 @@ export class TaskBoard {
    * The owner reports the execution result onto the task (spec: report 是任务状态的唯一写入通道）.
    * working → person/review; the ticket then waits for user acceptance.
    */
-  report({ ticketId, summary, evidence, sections }) {
+  report({ ticketId, summary, evidence, sections, experience, by = 'owner' }) {
     if (typeof summary !== 'string' || !summary.trim()) throw new TaskError('summary-required', 'report: summary must be a non-empty string')
     // 结构化报告（#67）: 结果/变更/验证/风险四段要么全给要么不给 — half a structure is worse than none.
     if (sections !== undefined) {
@@ -192,8 +234,9 @@ export class TaskBoard {
         && ['result', 'changes', 'verification', 'risks'].every(k => typeof sections[k] === 'string' && sections[k].trim())
       if (!ok) throw new TaskError('sections-incomplete', 'report: sections must carry all four non-empty segments: result/changes/verification/risks')
     }
-    const ticket = this.#transition(ticketId, 'person/review', 'owner')
-    const report = { summary: summary.trim(), evidence: evidence ?? null, at: this.now() }
+    const ticket = this.#transition(ticketId, 'person/review', by)
+    const report = { summary: summary.trim(), evidence: evidence ?? null, at: this.now(),
+      ...(experience && { experience }) }
     if (sections !== undefined) report.sections = { result: sections.result.trim(), changes: sections.changes.trim(), verification: sections.verification.trim(), risks: sections.risks.trim() }
     return this.#updateTicket({ ...ticket, report })
   }
@@ -257,14 +300,43 @@ export class TaskBoard {
     return this.#transition(ticketId, 'working', by ?? 'route')
   }
 
+  queueTopicContinuation(ticketId, { by }) {
+    return this.#transition(ticketId, 'queued', by, TOPIC_CONTINUATION)
+  }
+
+  waitForTopicCi(ticketId) {
+    return this.#transition(ticketId, 'external/ci', 'worker', TOPIC_CI_WAIT)
+  }
+
+  takeOverTopic(ticketId) {
+    return this.#transition(ticketId, 'queued', 'user', TOPIC_TAKEOVER)
+  }
+
   /** A background check without a new result has nothing for the user to accept. */
   finishBackgroundCheck(ticketId) {
     return this.#transition(ticketId, 'done', 'system', BACKGROUND_NO_RESULT)
   }
 
-  /** The user accepts the reported result (person/review → done; 等用户验收是挡板）. */
-  accept(ticketId) {
-    return this.#transition(ticketId, 'done', 'user')
+  /** Acceptance is attributed to the user by default. Cross-repository reviews are attributed to the L2. */
+  accept(ticketId, { by = 'user' } = {}) {
+    return this.#transition(ticketId, 'done', by)
+  }
+
+  /** Archive the accepted result before opening a new round on the same topic case. */
+  reopenTopicAnalysis(ticketId, { requestId, assignment, originalAssignment }) {
+    const ticket = this.#mustGet(ticketId)
+    if (!ticket.report?.summary || !ticket.report.evidence) {
+      throw new TaskError('topic-analysis-unresolved', 'Only a topic case closed with evidence can continue.')
+    }
+    const round = ticket.round ?? 1
+    const closed = { round, assignment: ticket.assignment ?? originalAssignment, requestId: ticket.requestId,
+      ...(ticket.resultVersion && { resultVersion: ticket.resultVersion }),
+      ...(ticket.topicWait && { topicWait: ticket.topicWait }), ...(ticket.topicHandoff && { topicHandoff: ticket.topicHandoff }),
+      report: ticket.report, closedAt: ticket.transitions?.findLast(transition => transition.to === 'done')?.at ?? ticket.updatedAt }
+    const { resultVersion, ...reopened } = this.#transition(ticketId, 'idle', 'user', TOPIC_REOPEN)
+    return this.#updateTicket({ ...reopened, round: round + 1, requestId, assignment,
+      roundHistory: [...(ticket.roundHistory ?? []), closed], report: null, topicWait: null, topicHandoff: null,
+      lastDelivery: { state: 'queued', at: reopened.updatedAt } })
   }
 
   /**
@@ -475,6 +547,7 @@ export class TaskBoard {
       const ticket = JSON.parse(String(raw.value))
       const stage = normalizeStage(ticket.stage)
       if (!['working', 'idle', 'queued'].includes(stage)) continue
+      if (['local-analysis', 'topic-type', 'topic-analysis'].includes(ticket.mechanism) || isCrossRepoTask(ticket)) continue
       const assignments = (ticket.assignments ?? []).map(a =>
         a.state === 'running' ? { ...a, state: 'ended', endedAt: this.now(), endReason: 'host restarted' } : a)
       this.#updateTicket({ ...ticket, stage, assignments, recoveryPending: true, updatedAt: this.now() })
@@ -509,5 +582,6 @@ export function stageDetail(ticket) {
     : ticket.stage === 'failed' ? ticket.failed?.reason
     : ticket.stage === 'person/answer' ? ticket.question?.text
     : ticket.stage === 'person/confirm' ? ticket.pendingConfirm?.text
+    : ticket.stage === 'external/ci' ? ticket.topicWait.repository + ' · CI ' + ticket.topicWait.runId
     : undefined
 }

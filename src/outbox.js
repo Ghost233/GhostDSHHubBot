@@ -21,6 +21,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { archiveRunNotification } from './runs.js'
+import { sameFeishuChat } from './inbox.js'
 
 /** Backoff caps by row kind (spec: 回复上限 1 分钟、注入上限 5 分钟）. */
 const CAP_MS = { inject: 5 * 60_000, inbox: 5 * 60_000, reply: 60_000 }
@@ -121,6 +122,53 @@ export function updateOutboxRow(store, row) {
   store.db.prepare('UPDATE outbox SET value = ? WHERE id = ?').run(JSON.stringify(row), row.id)
 }
 
+function recordSteerNotice(store, row, suffix, body) {
+  if (row.mode !== 'steer' || !row.triggerId) return
+  const raw = store.db.prepare('SELECT value FROM trigger WHERE id = ?').get(row.triggerId)
+  const trigger = raw && JSON.parse(String(raw.value))
+  if (trigger?.kind !== 'feishu' || trigger.dropped || !trigger.source?.chatId
+    || !trigger.authorization?.actor || trigger.source.openId !== trigger.authorization.actor) return
+  const id = row.id + suffix
+  if (!store.db.prepare('SELECT 1 FROM outbox WHERE id = ?').get(id)) {
+    insertOutbox(store, { id, ticketId: row.ticketId, triggerId: trigger.id, kind: 'reply', state: 'recorded',
+      to: 'feishu:chat:' + trigger.source.chatId, requestId: id, body })
+  }
+}
+
+/** Persist the Host admission and its original-source receipt together. */
+export function markWorkerPromptAccepted(store, row) {
+  return writeOutboxTransaction(store, () => {
+    updateOutboxRow(store, { ...row, state: 'sent', sentAt: new Date().toISOString() })
+    recordSteerNotice(store, row, '-steer-admitted',
+      '已送入原会话 ' + row.sessionId + '，等待下一步处理（任务 ' + row.ticketId + '）。')
+  })
+}
+
+/** An interrupted worker admission is not safe to replay automatically until its host receipt is known. */
+export function markUncertainWorkerPrompt(store, id, tasks) {
+  return writeOutboxTransaction(store, () => {
+    const raw = store.db.prepare('SELECT value FROM outbox WHERE id = ?').get(id)
+    const row = raw && JSON.parse(String(raw.value))
+    if (!row || row.kind !== 'worker-prompt' || row.state === 'sent') return
+    const reason = '执行会话的输入接收结果不明；请先检查原会话，再决定是否重试。'
+    updateOutboxRow(store, { ...row, state: 'failed', originState: 'recorded', retryable: false, lastError: reason })
+    recordSteerNotice(store, row, '-steer-unconfirmed',
+      '无法确认是否送入原会话 ' + row.sessionId + '，未自动重发；请先检查原会话（任务 ' + row.ticketId + '）。')
+    const affected = row.ticketId ? [tasks?.getTicket(row.ticketId)] : store.db.prepare(
+      "SELECT value FROM ticket WHERE json_extract(value, '$.workerSession.sessionId') = ?",
+    ).all(row.sessionId).map(item => JSON.parse(String(item.value)))
+    for (const ticket of affected) {
+      if (ticket?.stage === 'working' && ticket.workerSession?.sessionId === row.sessionId) {
+        tasks.escalate({ ticketId: ticket.id, reason, by: 'system' })
+      }
+    }
+    const problemId = id + '-problem'
+    if (!store.db.prepare('SELECT 1 FROM outbox WHERE id = ?').get(problemId)) {
+      insertOutbox(store, { id: problemId, ticketId: row.ticketId, kind: 'system-problem', to: 'chief', body: reason, state: 'recorded' })
+    }
+  })
+}
+
 /**
  * The channel-agnostic recorded-reply driver (双轴审查 P1-2: feishu/github deliverReplies were ~25-line
  * isomorphic copies and had already drifted — feishu missed ORDER BY, counters were named per channel).
@@ -130,7 +178,7 @@ export function updateOutboxRow(store, row) {
  * @param {{ store: import('./store.js').Store, logger: { warn: Function }, now: () => string,
  *   channel: string, prefix: string, maxAttempts: number,
  *   parseTarget: (to: string) => unknown,  // null = unparseable → the row fails immediately
- *   send: (target: unknown, body: string, row: object) => Promise<void | false>, // false leaves the row available for a later pass
+ *   send: (target: unknown, body: string, row: object) => Promise<void | false | object>, // an object carries receipt fields
  *   prepareBody?: (body: string) => string, canContinue?: () => boolean }} deps
  */
 /**
@@ -168,9 +216,10 @@ async function deliverRecordedRepliesPass({ store, logger, now, channel, prefix,
     }
     const body = prepareBody ? prepareBody(row.body) : row.body
     try {
-      if (await send(target, body, row) === false) continue
+      const receipt = await send(target, body, row)
+      if (receipt === false) continue
       if (store.closed) break
-      updateOutboxRow(store, { ...row, state: 'sent', sentAt: now() })
+      updateOutboxRow(store, { ...row, ...receipt, state: 'sent', sentAt: now() })
       delivered++
     } catch (error) {
       if (store.closed) break
@@ -251,16 +300,22 @@ export class OutboxRunner {
   }
 
   /** All queued delivery rows, oldest first, grouped by ticket or owner inbox. */
-  #pendingByTicket({ kind, excludeKind }) {
+  #pendingByTicket({ kind, excludeKind, ticketIds }) {
     const rows = this.store.db.prepare('SELECT value FROM outbox ORDER BY at, rowid').all()
       .map(raw => JSON.parse(String(raw.value)))
       .filter(row => row.state === 'queued' && (kind === undefined || row.kind === kind)
-        && (excludeKind === undefined || row.kind !== excludeKind))
+        && (excludeKind === undefined || row.kind !== excludeKind)
+        && (ticketIds === undefined || ticketIds.has(row.ticketId)))
     const groups = new Map()
     for (const row of rows) {
-      const ownerLane = ['inbox', 'stop', 'deferred-decision', 'owner-switch-control'].includes(row.kind)
+      const ownerLane = ['inbox', 'stop', 'deferred-decision', 'owner-switch-control', 'workspace-feishu-inbox'].includes(row.kind)
       const channelReply = row.kind === 'reply' && typeof row.to === 'string' && /^(feishu|github):/.test(row.to)
-      const key = channelReply ? 'reply:' + row.to : row.ticketId ?? (ownerLane ? row.kind + ':' + row.to : '')
+      const isolatedLane = ['workspace-github-update', 'division-ready', 'cross-repo-summary', 'native-watch-notice',
+        'workspace-feishu-followup', 'workspace-feishu-topic-discussion', 'workspace-feishu-topic-review'].includes(row.kind)
+      const key = row.kind === 'topic-analysis' ? 'topic:' + row.sessionId
+        : ['workspace-feishu-stop', 'workspace-feishu-steer', 'topic-memory'].includes(row.kind) ? row.id
+        : channelReply ? 'reply:' + row.to : isolatedLane ? row.kind + ':' + (row.ticketId ?? row.id)
+        : row.ticketId ?? (ownerLane ? row.kind + ':' + row.to : '')
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(row)
     }
@@ -274,7 +329,7 @@ export class OutboxRunner {
     const trigger = JSON.parse(String(raw.value))
     const chatId = trigger.source?.chatId
     if (!trigger.authorization || trigger.dropped || trigger.injectedAt || typeof chatId !== 'string' || !chatId) return null
-    return JSON.stringify([chatId, trigger.ownerSwitchRef ?? null])
+    return { chatId, actor: trigger.authorization.actor, switchRef: trigger.ownerSwitchRef ?? null }
   }
 
   /**
@@ -295,9 +350,11 @@ export class OutboxRunner {
     const chat = this.#pendingChat(head)
     if (chat) for (const pending of tail) {
       const candidate = this.#readRow(pending.id)
+      const other = candidate && this.#pendingChat(candidate)
       if (!candidate || candidate.state !== 'queued' || candidate.kind !== 'inbox' || candidate.to !== head.to
         || (candidate.nextRetryAt !== null && candidate.nextRetryAt > nowMs)
-        || candidate.cohortClaimedAt || candidate.settledWith != null || this.#pendingChat(candidate) !== chat) break
+        || candidate.cohortClaimedAt || candidate.settledWith != null || !other
+        || !sameFeishuChat(other.chatId, chat.chatId) || other.actor !== chat.actor || other.switchRef !== chat.switchRef) break
       members.push(candidate)
     }
     const frozen = {
@@ -356,31 +413,41 @@ export class OutboxRunner {
    * 3) 幂等 — 每次尝试之前重新读库里的当前行：别处（重投/丢弃/另一条路径）已经把它推进终态
    *    （sent/recorded/failed）或删掉时直接跳过，绝不凭旧快照再投一次；requestId 等字段一律沿用库里的当前值。
    */
-  async tick({ kind, excludeKind } = {}) {
+  async tick({ kind, excludeKind, ticketIds } = {}) {
     const nowMs = this.now()
-    const groups = this.#pendingByTicket({ kind, excludeKind })
+    const groups = this.#pendingByTicket({ kind, excludeKind, ticketIds })
     // Interrupts must not wait behind a blocked ordinary prompt.
     const ordered = [...groups].sort(([, a], [, b]) => Number(b[0].kind === 'stop') - Number(a[0].kind === 'stop'))
-    for (const [key, rows] of ordered) {
-      if (this.store.closed) return
-      if (this.#activeDrains.has(key)) continue // 这张票已有一轮 drain 在途 → 本轮不重入
-      this.#activeDrains.add(key)
-      try {
-        for (let index = 0; index < rows.length; index++) {
-          if (this.store.closed) return
-          const current = this.#readRow(rows[index].id)
-          // A stale snapshot may still contain members that were just requeued with their head.
-          if (current === undefined || current.state !== 'queued' || current.settledWith != null) continue
-          if (current.nextRetryAt !== null && current.nextRetryAt > nowMs) break // 当前值未到期，队尾等待
-          // S07: 只把「同 owner、同聊天、连续、到期」的待投递前缀合成一次唤醒；成员表在投递之前先冻结，
-          // 已在途/已冻结的队头直接复用库里那份成员表，绝不重新推导。
-          const head = this.#claimCohort(current, rows.slice(index + 1), nowMs)
-          const done = await this.#attempt(head)
-          if (!done) break // failed attempts keep the head in place until it is sent or declared failed
-        }
-      } finally {
-        this.#activeDrains.delete(key)
+    const isIndependent = row => ['workspace-division', 'workspace-feishu-steer', 'topic-memory'].includes(row.kind)
+    const independent = []
+    // A slow admission must not delay a sibling division or Steer verification.
+    const other = async () => {
+      for (const [key, rows] of ordered) {
+        if (isIndependent(rows[0])) continue
+        await this.#drain(key, rows, nowMs)
       }
+    }
+    for (const [key, rows] of ordered) {
+      if (isIndependent(rows[0])) independent.push(this.#drain(key, rows, nowMs))
+    }
+    await Promise.all([other(), ...independent])
+  }
+
+  async #drain(key, rows, nowMs) {
+    if (this.store.closed || this.#activeDrains.has(key)) return
+    this.#activeDrains.add(key)
+    try {
+      for (let index = 0; index < rows.length; index++) {
+        if (this.store.closed) return
+        // A stale snapshot may still contain members that were just requeued with their head.
+        const current = this.#readRow(rows[index].id)
+        if (current === undefined || current.state !== 'queued' || current.settledWith != null) continue
+        if (current.nextRetryAt !== null && current.nextRetryAt > nowMs) break
+        const head = this.#claimCohort(current, rows.slice(index + 1), nowMs)
+        if (!await this.#attempt(head)) break
+      }
+    } finally {
+      this.#activeDrains.delete(key)
     }
   }
 
@@ -394,6 +461,9 @@ export class OutboxRunner {
       // membership: postponing is still a retry, and re-deriving after it would let later arrivals in.
       const result = await this.deliver(row)
       if (this.store.closed) return true
+      const latest = this.#readRow(row.id)
+      if (latest?.state !== 'queued') return true
+      row = latest
       if (result && typeof result.postponeMs === 'number') {
         this.#writeRow({ ...row, nextRetryAt: this.now() + result.postponeMs })
         return false

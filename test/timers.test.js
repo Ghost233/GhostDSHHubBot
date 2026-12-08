@@ -42,7 +42,7 @@ const OWNERS = {
  * The fake Router mirrors the real one's idempotency contract: the same `triggerRef` yields the SAME ticket
  * with `deduped: true`, which is what makes a retried timer occurrence harmless.
  */
-function fixture({ dir, owners = OWNERS, route, getTicket, authorizeCreate, startAt = T0 } = {}) {
+function fixture({ dir, owners = OWNERS, route, getTicket, authorizeCreate, readNativeWatch, startAt = T0 } = {}) {
   const stateDir = dir ?? mkdtempSync(join(tmpdir(), 'hub-bot-timers-'))
   const store = new Store(stateDir)
   let clock = startAt
@@ -63,7 +63,7 @@ function fixture({ dir, owners = OWNERS, route, getTicket, authorizeCreate, star
     return receipt
   }
   const timers = new TimerService({
-    store, getOwner: id => registry[id], getTicket, routeBackground, now: () => clock,
+    store, getOwner: id => registry[id], getTicket, routeBackground, readNativeWatch, now: () => clock,
     ...(authorizeCreate && { authorizeCreate }),
   })
   return {
@@ -83,6 +83,72 @@ function schedule(timers, overrides = {}) {
     message: '跟进：检查 #40 的定时器是否已落地', ...overrides,
   })
 }
+
+test('native watch records one fact per occurrence and one notice for a continuous anomaly across restart', async t => {
+  const ordinary = { state: 'running', cursor: 13, pendingInput: [] }
+  const waiting = { state: 'pending-input', cursor: 15, pendingInput: ['question'] }
+  const reads = []
+  let result = ordinary
+  const readNativeWatch = async watch => {
+    reads.push(watch.sessionId)
+    return result
+  }
+  const first = fixture({ readNativeWatch })
+  t.after(() => first.cleanup())
+  const timer = await first.timers.createNativeWatch({ ownerId: 'repo-DSH', workspaceId: 'ws-A',
+    originSessionId: 'native-L2', sessionId: 'native-X', rpcId: 'user-watch', everyMinutes: 1,
+    notify: 'pending-input', end: at(T0 + 6 * 60_000) }, async () => {})
+  const view = fixture => fixture.timers.get(timer.id).watch
+  const notices = fixture => fixture.store.db.prepare("SELECT value FROM outbox WHERE json_extract(value, '$.kind') = 'native-watch-notice'").all()
+    .map(row => JSON.parse(row.value))
+  first.advance(60_000)
+  await Promise.all([first.timers.tick(), first.timers.tick()])
+  assert.equal(view(first).latestObservation.state, 'running')
+  assert.equal(notices(first).length, 0)
+  result = waiting
+  first.advance(60_000)
+  await first.timers.tick()
+  const [notice] = notices(first)
+  assert.equal(notice.to, 'session:native-L2')
+  assert.equal(notice.state, 'queued')
+  assert.equal(view(first).alert.id, notice.id)
+  assert.equal(view(first).alert.evidence.cursor, 15)
+  assert.equal(view(first).alert.delivery.state, 'queued')
+  assert.equal(first.calls.length, 0)
+  first.closeOnly()
+
+  const f = fixture({ dir: first.stateDir, readNativeWatch, startAt: T0 + 3 * 60_000 })
+  t.after(() => f.closeOnly())
+  result = { ...waiting, cursor: 18 }
+  await f.timers.tick()
+  await f.timers.tick()
+  assert.equal(notices(f).length, 1)
+  assert.equal(view(f).alert.id, notice.id)
+  assert.equal(view(f).alert.evidence.cursor, 18)
+  assert.deepEqual(reads, ['native-X', 'native-X', 'native-X'])
+  assert.equal(f.store.db.prepare("SELECT count(*) AS count FROM trigger WHERE json_extract(value, '$.kind') = 'native-watch'").get().count, 3)
+
+  f.timers.pause(timer.id)
+  f.advance(60_000)
+  assert.equal((await f.timers.tick()).fired, 0)
+  assert.equal(reads.length, 3)
+  f.timers.resume(timer.id)
+  result = { state: 'idle', cursor: 24, pendingInput: [] }
+  await f.timers.tick()
+  assert.equal(view(f).alert.active, false)
+  assert.equal(notices(f).length, 1)
+  result = { ...waiting, cursor: 27 }
+  f.advance(60_000)
+  await f.timers.tick()
+  assert.equal(notices(f).length, 2)
+  assert.notEqual(view(f).alert.id, notice.id)
+  f.timers.cancel(timer.id)
+  f.advance(60_000)
+  assert.equal((await f.timers.tick()).fired, 0)
+  assert.equal(f.timers.get(timer.id).status, 'cancelled')
+  assert.equal(reads.length, 5)
+  assert.equal(f.calls.length, 0)
+})
 
 test('daily creation stores the first Shanghai occurrence across local midnight', t => {
   // 23:59 Sunday in Shanghai, still Sunday afternoon in UTC.

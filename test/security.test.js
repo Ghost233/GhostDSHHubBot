@@ -198,10 +198,11 @@ async function ownerToolsHarness(f) {
       create: async () => ({ sessionId: 'session-w2' }),
     },
   }
+  api.sessions = { prompt: ({ signal, ...request }) => ctx.sessionController.prompt({ ...request, content: [{ type: 'text', text: request.text }] }, signal) }
   ownerTools.apply(ctx)
   const binding = f.registry.get(f.owner.id)
   const id = binding.sessionId ?? f.registry.bindSession(f.owner.id, 'session-o1').sessionId
-  return { tools, prompts, exec: { agent: { id }, signal: AbortSignal.timeout(5000) } }
+  return { tools, prompts, exec: { agent: { id }, callId: 'fixture-security-call', signal: AbortSignal.timeout(5000) } }
 }
 
 test('inject_session 命中黑名单 (带 ticketId): 抛错不注入, 票转 person/confirm, 用户确认后注入执行', async () => {
@@ -231,6 +232,22 @@ test('inject_session 命中黑名单 (带 ticketId): 抛错不注入, 票转 per
     const ticket2 = f.tickets()[0]
     assert.equal(ticket2.stage, 'working')
     assert.equal(ticket2.confirmOutcome.kind, 'confirmed')
+  } finally { f.cleanup() }
+})
+
+test('an approved dangerous steer retains its mode and original worker', async () => {
+  const f = fixture()
+  try {
+    const work = await f.router.routeToOwner({ ownerId: f.owner.id, message: '正常任务' })
+    f.router.tasks.bindWorkerSession(work.ticketId, { sessionId: 'session-w1', cwd: join(f.owner.cwd, 'worker') })
+    const h = await ownerToolsHarness(f)
+    await assert.rejects(() => h.tools.get('inject_session').execute({
+      sessionId: 'session-w1', ticketId: work.ticketId, text: 'rm -rf /tmp/x', mode: 'steer',
+    }, h.exec), /命中危险命令黑名单/)
+    await f.router.routeToOwner({ ownerId: f.owner.id, ticketId: work.ticketId, resolution: 'confirm', message: '确认' })
+    const released = f.calls.prompt.at(-1)
+    assert.equal(released.sessionId, 'session-w1')
+    assert.equal(released.mode, 'steer')
   } finally { f.cleanup() }
 })
 

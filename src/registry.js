@@ -15,7 +15,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 
 /** A registry rule violation: unknown id, bad kind, missing identity fields. Carries a machine-readable code like TaskError (双轴审查 P2). */
 export class RegistryError extends Error {
@@ -121,13 +121,13 @@ export class OwnerRegistry {
    * allocates its own directory under scratchRoot and is marked transient. Identity ids make re-creation idempotent.
    */
   create({ kind, cwd, workspace }) {
-    if (!KINDS.has(kind)) throw new RegistryError('create_owner: kind must be repo, dir, or scratch, got "' + kind + '"')
+    if (!KINDS.has(kind)) throw new RegistryError('owner registration: kind must be repo, dir, or scratch, got "' + kind + '"')
     if (kind === 'repo') {
-      if (!workspace || typeof workspace !== 'string') throw new RegistryError('create_owner(repo) requires workspace')
-      if (!cwd || typeof cwd !== 'string') throw new RegistryError('create_owner(repo) requires cwd')
+      if (!workspace || typeof workspace !== 'string') throw new RegistryError('owner registration (repo) requires workspace')
+      if (!cwd || typeof cwd !== 'string') throw new RegistryError('owner registration (repo) requires cwd')
     }
     if (kind === 'dir' && (!cwd || typeof cwd !== 'string')) {
-      throw new RegistryError('create_owner(dir) requires cwd — the directory is the identity, never a guess')
+      throw new RegistryError('owner registration (dir) requires cwd — the directory is the identity, never a guess')
     }
     const id = ownerIdFor({ kind, workspace, cwd }, this.ids)
     const existing = this.#read(id)
@@ -142,6 +142,37 @@ export class OwnerRegistry {
       sessionId: null, status: 'pending',
       transient: kind === 'scratch', recycled: false, createdAt: at, updatedAt: at,
     })
+  }
+
+  /** Configure one existing DSH workspace and its explicitly selected Home Repo repositories. */
+  configureWorkspace({ workspaceId, workspace, cwd, repositories }) {
+    if (typeof workspaceId !== 'string' || !workspaceId.trim() || typeof cwd !== 'string' || !isAbsolute(cwd)
+      || !Array.isArray(repositories)) throw new RegistryError('workspace registration requires an ID, absolute cwd and repository list')
+    const id = 'workspace-' + createHash('sha256').update(workspaceId).digest('hex').slice(0, 16)
+    const existing = this.#read(id)
+    if (existing && (existing.workspaceId !== workspaceId || resolve(existing.cwd) !== resolve(cwd))) {
+      throw new RegistryError('workspace identity or path changed; existing sessions must not be rebound automatically')
+    }
+    const names = new Set(), paths = new Set()
+    const selected = repositories.map(repo => {
+      if (!repo || typeof repo.name !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(repo.name)
+        || typeof repo.cwd !== 'string' || !isAbsolute(repo.cwd)) throw new RegistryError('invalid workspace repository')
+      const name = repo.name.toLowerCase(), path = resolve(repo.cwd)
+      if (names.has(name) || paths.has(path)) throw new RegistryError('duplicate workspace repository')
+      names.add(name); paths.add(path)
+      return { name: repo.name, cwd: path }
+    })
+    for (const owner of this.list()) {
+      if (owner.id === id || owner.kind !== 'workspace' || owner.recycled) continue
+      if ((owner.repositories ?? []).some(repo => names.has(String(repo.name).toLowerCase()) || paths.has(resolve(repo.cwd)))) {
+        throw new RegistryError('仓库已绑定其他工作区 (repository already belongs to another workspace)')
+      }
+    }
+    const at = this.now()
+    return this.#write(existing
+      ? { ...existing, workspace: workspace ?? existing.workspace, repositories: selected, updatedAt: at }
+      : { id, role: 'owner', kind: 'workspace', workspaceId, workspace: workspace ?? null, cwd: resolve(cwd), repositories: selected,
+          sessionId: null, status: 'pending', transient: false, recycled: false, createdAt: at, updatedAt: at })
   }
 
   /** Binds a live Session to an owner: the lazy-creation transition pending → created. */

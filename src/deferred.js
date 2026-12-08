@@ -24,7 +24,7 @@ export const DEFERRED_TYPES = ['confirm', 'answer']
 export const DEFERRED_TTL_MS = 24 * 60 * 60 * 1000
 
 /** Action types whose fulfillment needs a real execution destination — resolve fails closed without one. */
-export const DEFERRED_REQUIRES_TARGET = ['fork', 'dangerous-inject']
+export const DEFERRED_REQUIRES_TARGET = ['fork', 'dangerous-inject', 'create-topic-type']
 
 /** Facts that must never change after the first attach （票面权威）. Mirrors TaskBoard's immutable set. */
 export const DEFERRED_IMMUTABLE_FACTS = [
@@ -49,7 +49,8 @@ export function actionNeedsTarget(action) {
 }
 
 function targetsOwner(action) {
-  return action.type === 'dangerous-inject' && ['route', 'follow-up'].includes(action.entry)
+  return action.type === 'create-topic-type'
+    || (action.type === 'dangerous-inject' && ['route', 'follow-up'].includes(action.entry))
 }
 
 /** A deferred-registry failure with a machine-readable code (mirrors TaskError's contract for tool surfaces). */
@@ -250,6 +251,16 @@ export class DeferredRegistry {
     return this.list({ ticketId, status: 'pending' })
   }
 
+  /** Preserve the original question as closed evidence when the human takes over its exact topic item. */
+  retireTopicAnswer(ticketId, requestId) {
+    return this.#write(() => {
+      const doc = this.#load(requestId)
+      if (doc?.ticketId !== ticketId || doc.type !== 'answer' || doc.status !== 'pending'
+        || this.#waitingTicket(doc)?.mechanism !== 'topic-analysis') return
+      this.#close(doc, 'cancelled', { kind: 'topic-handoff', reason: '用户已接手原专题事项。', at: this.now() }, this.now())
+    })
+  }
+
   /**
    * Applies one structured decision. A registered handler runs only after its approval commits.
    * `hasTimelyReceipt` is trusted evidence from the caller's persisted receipt scan.
@@ -348,7 +359,9 @@ export class DeferredRegistry {
     const decisionFacts = { decision, by: who.actor, at, ...receipt }
     if (decision === 'cancel') {
       const reason = answerText || null
-      if (doc.type === 'answer') this.tasks.resume(doc.ticketId, { by: 'user' })
+      if (doc.type === 'answer' && ticket.mechanism === 'topic-analysis') {
+        this.tasks.escalate({ ticketId: doc.ticketId, reason: reason ?? '已取消专题答复', by: 'user' })
+      } else if (doc.type === 'answer') this.tasks.resume(doc.ticketId, { by: 'user' })
       else this.tasks.cancel(doc.ticketId, { by: 'user', reason: reason ?? undefined, kind: 'cancelled' })
       const closed = this.#close(doc, 'cancelled', { ...decisionFacts, reason, ticketDriven: true }, at)
       return this.#result(closed, decision, { duplicate: false, executed: true, text: null })
@@ -370,7 +383,8 @@ export class DeferredRegistry {
           return new DeferredError('receiver-stale', reason)
         }
       }
-      this.tasks.resume(doc.ticketId, { by: 'route' })
+      if (ticket.mechanism === 'topic-analysis') this.tasks.queueTopicContinuation(doc.ticketId, { by: 'user' })
+      else this.tasks.resume(doc.ticketId, { by: 'route' })
       const closed = this.#close(doc, 'answered', {
         ...decisionFacts, text: answerText, ticketDriven: true, executed: false, delivery: { state: 'queued' },
       }, at)

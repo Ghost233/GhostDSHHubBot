@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Store, StoreError, SCHEMA_VERSION, migrations } from '../src/store.js'
+import { OwnerRegistry } from '../src/registry.js'
+import { Router } from '../src/router.js'
 
 /** One throwaway state directory per test. */
 function tempStateDir() {
@@ -54,6 +56,54 @@ test('an existing schema-1 database is upgraded in place, keeping its rows', t =
   assert.deepEqual(store.get('owner.registry'), { owners: [{ id: 'repo:DSH-Workflow' }] })
   const tables = store.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name)
   assert.ok(tables.includes('timer'), 'the 1→2 migration must add the timer table to an existing database')
+})
+
+test('a schema-1 upgrade preserves owner, authorization, audit, pending confirmation and queued work', async t => {
+  const stateDir = tempStateDir()
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  const legacy = new DatabaseSync(join(stateDir, 'hub-bot.sqlite'))
+  migrations[0](legacy)
+  legacy.exec('PRAGMA user_version=1')
+  const at = '2026-12-06T00:00:00.000Z'
+  const authorization = { actor: 'legacy-user', source: 'dsh', at }
+  const owner = { id: 'repo-legacy', role: 'owner', kind: 'repo', workspace: 'legacy', cwd: '/tmp/legacy',
+    sessionId: 'session-legacy-owner', status: 'created', transient: false, recycled: false, createdAt: at, updatedAt: at }
+  const trigger = { id: 'trg-legacy', kind: 'route', ownerId: owner.id, message: 'legacy work', authorization, at,
+    source: { kind: 'route', addressing: 'direct' }, policy: { mode: 'queue', allowed: true } }
+  const ticket = { id: 'tsk-legacy', triggerId: trigger.id, owner: owner.id, stage: 'idle', mechanism: 'inject',
+    targetSession: owner.sessionId, requestId: 'legacy-request', authorization, createdAt: at, updatedAt: at,
+    transitions: [{ from: 'idle', to: 'idle', by: 'fixture', at }] }
+  const pending = { ...ticket, id: 'tsk-legacy-confirm', stage: 'person/confirm', requestId: 'legacy-confirm-request',
+    pendingConfirm: { text: 'confirm legacy action', at, action: { type: 'fork', sessionId: 'legacy-worker' } } }
+  const outbox = { id: 'out-legacy', ticketId: ticket.id, kind: 'inject', to: 'session:' + owner.sessionId,
+    sessionId: owner.sessionId, requestId: ticket.requestId, body: 'legacy queued work', state: 'queued',
+    attempts: 0, nextRetryAt: null, createdAt: at }
+  legacy.prepare('INSERT INTO owner (id, value) VALUES (?, ?)').run(owner.id, JSON.stringify(owner))
+  legacy.prepare('INSERT INTO trigger (id, value, at) VALUES (?, ?, ?)').run(trigger.id, JSON.stringify(trigger), at)
+  for (const row of [ticket, pending]) legacy.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(row.id, JSON.stringify(row))
+  legacy.prepare('INSERT INTO outbox (id, value, at) VALUES (?, ?, ?)').run(outbox.id, JSON.stringify(outbox), at)
+  legacy.close()
+
+  const store = new Store(stateDir)
+  t.after(() => store.close())
+  const registry = new OwnerRegistry(store, { scratchRoot: join(stateDir, 'scratch') })
+  const prompts = []
+  const router = new Router({ store, registry, now: () => at, sessions: {
+    create: async () => { throw new Error('the preserved owner must be reused') },
+    prompt: async request => { prompts.push(request); return { accepted: true } },
+  } })
+  assert.equal(store.schemaVersion, 2)
+  assert.deepEqual(registry.get(owner.id), owner)
+  assert.deepEqual(router.getTrigger(trigger.id), trigger)
+  assert.deepEqual(router.getTicket(pending.id).pendingConfirm, pending.pendingConfirm)
+  assert.deepEqual(router.getTicket(ticket.id).authorization, authorization)
+  assert.deepEqual(router.getTicket(ticket.id).transitions, ticket.transitions)
+  await router.tick()
+  await router.tick()
+  assert.deepEqual(prompts.map(({ sessionId, requestId }) => ({ sessionId, requestId })),
+    [{ sessionId: owner.sessionId, requestId: ticket.requestId }])
+  assert.equal(router.getTicket(ticket.id).stage, 'working')
+  assert.equal(router.getTicket(pending.id).stage, 'person/confirm')
 })
 
 test('creates the state directory when it does not exist yet', () => {

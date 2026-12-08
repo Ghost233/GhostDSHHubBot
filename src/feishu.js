@@ -487,6 +487,7 @@ export class FeishuSource {
       canContinue: () => !this.store.closed && this.config.enabled === true && this.credentials === credentials,
       parseTarget: to => to.startsWith('feishu:chat:') ? to.slice('feishu:chat:'.length) : to.slice('feishu:'.length),
       send: async (chatId, body, row) => {
+        if (row.kind === 'feishu-round-report') return false
         try {
           // Use the persisted row ID across remounts. Feishu controls the deduplication window.
           const uuid = createHash('sha256').update('hub-bot:feishu:' + row.id).digest('hex').slice(0, 50)

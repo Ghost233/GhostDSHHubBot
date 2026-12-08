@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { sameFeishuChat } from './inbox.js'
 
 const DRAFTS = 'handoff-summary:draft:'
 const DRAFTS_END = 'handoff-summary:draft;'
@@ -224,7 +225,7 @@ export class HandoffSummaryRegistry {
       throw new HandoffSummaryError('invalid-handoff-summary', 'Specify the draft and the original Feishu sender and chat.')
     }
     const draft = this.store.get(DRAFTS + draftId)
-    if (draft?.feishuOrigin?.actor !== actor || draft.feishuOrigin.chatId !== chatId) {
+    if (draft?.feishuOrigin?.actor !== actor || !sameFeishuChat(draft.feishuOrigin.chatId, chatId)) {
       throw new HandoffSummaryError('handoff-summary-not-found', 'This handoff summary draft is unavailable in the selected Feishu chat.')
     }
     const version = this.#requireBinding({ ownerId: draft.ownerId, expectedSessionId: draft.sourceSessionId })

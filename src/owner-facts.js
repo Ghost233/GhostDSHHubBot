@@ -16,6 +16,10 @@ const REPORT_OWNER_FILTER = `(
     AND json_extract(o.value, '$.to') = 'owner:' || :ownerId
     AND EXISTS (SELECT 1 FROM ticket t WHERE t.id = json_extract(o.value, '$.ticketId')
       AND json_extract(t.value, '$.owner') = :ownerId))
+  OR (json_extract(o.value, '$.kind') IN ('division-ready', 'division-verdict', 'division-report-ignored', 'cross-repo-summary', 'feishu-round-report')
+    AND json_extract(o.value, '$.ownerId') = :ownerId
+    AND EXISTS (SELECT 1 FROM ticket t WHERE t.id = json_extract(o.value, '$.ticketId')
+      AND json_extract(t.value, '$.owner') = :ownerId))
 )`
 
 const TICKET_STAGE = "json_extract(t.value, '$.stage')"
@@ -27,7 +31,8 @@ const TICKET_INDEX_ORDER = "COALESCE(updatedAt, '') DESC, t.id"
 const MATCHING_STAGES = `${TICKET_STAGE} IN (SELECT value FROM json_each(:stages))`
 const REPORT_RECORD_INDEX = {
   columns: `o.id, 'outbox' AS kind, o.at, json_extract(o.value, '$.kind') AS reportKind,
-    json_extract(o.value, '$.state') AS state, json_extract(o.value, '$.ticketId') AS ticketId`,
+    COALESCE(json_extract(o.value, '$.deliveryStatus'), json_extract(o.value, '$.state')) AS state,
+    json_extract(o.value, '$.ticketId') AS ticketId`,
   source: `FROM outbox o WHERE ${REPORT_OWNER_FILTER}`,
   order: 'o.at DESC, o.id',
 }
@@ -62,6 +67,12 @@ function readReportRecordIndex(store, ownerId) {
   return store.db.prepare(`SELECT ${columns} ${source} ORDER BY ${order}`).all({ ownerId }).map(row => ({ ...row }))
 }
 
+export function projectFeishuReportDelivery(row) {
+  const { id, operationId, deliveryStatus, divisionId, round, decision, verdictVersion, resultVersion, receipt, sentAt } = row
+  return { id, operationId, deliveryStatus, ...(resultVersion ? { resultVersion } : { divisionId, round, decision, verdictVersion }),
+    receipt: receipt ?? null, sentAt: sentAt ?? null }
+}
+
 /** Looks up the exact ticket or a stored report snapshot by persisted ID within one owner. */
 export function readOwnerFactDetail({ store, ownerId, kind, id }) {
   if (typeof id !== 'string' || !id || !registeredOwner(store, ownerId)) return undefined
@@ -89,7 +100,14 @@ export function readOwnerFactDetail({ store, ownerId, kind, id }) {
     summaries.push(report.body.slice(BACKGROUND_REPORT_PREFIX.length))
   }
   return { id, kind: report.kind, state: report.state, requestId: report.requestId ?? null,
-    ticketId: report.ticketId ?? null, triggerId: report.triggerId ?? null, at: report.createdAt, summaries }
+    ticketId: report.ticketId ?? null, triggerId: report.triggerId ?? null, at: report.createdAt, summaries,
+    ...(report.kind === 'division-report-ignored' && { audit: { round: report.round, reason: report.reason, sourceSessionId: report.sourceSessionId } }),
+    ...(report.kind === 'division-ready' && { round: report.round, report: report.report, sourceSessionId: report.sourceSessionId }),
+    ...(report.kind === 'division-verdict' && { verdict: report.verdict }),
+    ...(report.kind === 'cross-repo-summary' && { resultVersion: report.resultVersion, sessionId: report.sessionId,
+      ...(report.state === 'queued' && report.admissionState && { admissionState: report.admissionState }) }),
+    ...(report.kind === 'feishu-round-report' && projectFeishuReportDelivery(report)),
+  }
 }
 
 function byRecent(field) {
@@ -213,7 +231,8 @@ export function buildOwnerFacts({ store, ownerId, isArchived = () => false }) {
   })).sort(byRecent('at'))
   for (const { stage } of active) byStage[stage]++
   return {
-    owner: { id, role, kind, workspace: workspace ?? null, cwd, sessionId: sessionId ?? null, status, transient: transient === true },
+    owner: { id, role, kind, workspace: workspace ?? null, cwd, sessionId: sessionId ?? null, status, transient: transient === true,
+      ...(kind === 'workspace' && { workspaceId: owner.workspaceId, repositories: owner.repositories ?? [] }) },
     tickets: indexed(entries),
     activeTasks: { ...indexed(active), byStage },
     pending: indexed(pending),
@@ -331,8 +350,9 @@ export function formatOwnerFacts(facts) {
       owner.workspace && '工作区 ' + excerpt(owner.workspace, 120), '目录 ' + excerpt(owner.cwd, 220),
       owner.sessionId ? '当前会话 ' + excerpt(owner.sessionId, 92) : '当前未绑定',
     ].filter(Boolean).join(' · '),
-    chief ? '职责 路由到注册负责人，按票面归类和汇总。' : '职责 管理绑定目录内的任务，协调 L3 并汇报票面结果。',
-    '负责人使用只读工具，执行交由 L3。项目约定查阅绑定目录内的文档。',
+    chief ? '职责 路由到已绑定的工作区负责人，按票面归类和汇总。' : '职责 处理工作区内已授权的任务，保留可由用户接管的原生会话。',
+    owner.kind === 'workspace' && '已绑定仓库 ' + JSON.stringify(owner.repositories ?? []),
+    chief ? '总负责人不扫描仓库，也不执行任务。' : '执行遵循工作区归属、项目约定和用户授权。',
     '阶段与授权以持久票面为准。回答按原请求和期限接续，负责人接收方跟随稳定身份，执行会话接收方与动作目标按原记录。已保存的答复由投递流程接续。',
     preview('待处理事项', 'pending', facts, pendingLine, 5, 1350),
     counts && '未完成阶段 ' + counts,

@@ -336,7 +336,7 @@ export class OwnerSwitch {
         const replacementStatus = await this.sessions.status({ sessionId: row.newSessionId })
         if (!this.#same(row)) return
         if (replacementStatus !== 'idle' && replacementStatus !== 'busy') {
-          throw new OwnerSwitchError('new-session-unavailable', 'The initialized owner session is unavailable.')
+          throw new OwnerSwitchError('new-session-unavailable', '新负责人会话不可用，原负责人继续服务。')
         }
         if (this.sessions.isArchived?.(row.newSessionId)) {
           throw new OwnerSwitchError('new-session-archived', 'The initialized owner session is archived.')

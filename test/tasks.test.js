@@ -50,14 +50,15 @@ test('report accepts the four segments 结果/变更/验证/风险 only as a com
   } finally { cleanup() }
 })
 
-test('stage vocabulary: eight waiting stages + done, each with a verbatim user-facing reading', () => {
-  assert.deepEqual([...STAGES].sort(), ['blocked', 'done', 'failed', 'idle', 'person/answer', 'person/confirm', 'person/review', 'queued', 'working'])
+test('stage vocabulary: waiting stages and done each have a verbatim user-facing reading', () => {
+  assert.deepEqual([...STAGES].sort(), ['blocked', 'done', 'external/ci', 'failed', 'idle', 'person/answer', 'person/confirm', 'person/review', 'queued', 'working'])
   assert.equal(STAGE_TEXT['idle'], '待触发')
   assert.equal(STAGE_TEXT['queued'], '排队中')
   assert.equal(STAGE_TEXT['working'], '进行中')
   assert.equal(STAGE_TEXT['person/answer'], '等您回复')
   assert.equal(STAGE_TEXT['person/confirm'], '等您确认')
   assert.equal(STAGE_TEXT['person/review'], '等您验收')
+  assert.equal(STAGE_TEXT['external/ci'], '等待 CI')
   assert.equal(STAGE_TEXT['blocked'], '被卡住')
   assert.equal(STAGE_TEXT['failed'], '失败')
   assert.equal(STAGE_TEXT['done'], '完成')

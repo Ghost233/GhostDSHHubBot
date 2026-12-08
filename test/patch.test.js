@@ -24,7 +24,7 @@ const SKIP_REASON = 'no usable DSH test runtime (anchor ' + runtimeAnchor + '); 
  * Parses cordis.patch.yml exactly as the DSH loader parses a bundle patch, and applies it to an empty entry list.
  * Returns null when the test runtime cannot resolve the cordis include plugin (uninstalled fallback source, …).
  */
-async function patched() {
+async function patched(source = readFileSync(join(here, '..', 'cordis.patch.yml'), 'utf8'), entries = []) {
   if (!existsSync(runtimeAnchor)) return null
   // Only resolving the parser may fail softly (runtime absent or uninstalled) → skip. Once the parser is in hand,
   // errors from yaml.load/applyEntryPatches are errors in OUR cordis.patch.yml and must fail the test, not skip it.
@@ -40,9 +40,8 @@ async function patched() {
   } catch {
     return null
   }
-  const source = readFileSync(join(here, '..', 'cordis.patch.yml'), 'utf8')
   const patches = include.parseEntryYaml ? include.parseEntryYaml(source) : yaml.load(source, { schema: include.entryListSchema })
-  const result = include.applyEntryPatches([], patches, message => { throw new Error('patch warning: ' + message) })
+  const result = include.applyEntryPatches(entries, patches, message => { throw new Error('patch warning: ' + message) })
   return Array.isArray(result) ? result : result.data
 }
 
@@ -60,7 +59,21 @@ test('inserts the plugin entry and exactly the two owner presets', async t => {
   assert.equal(plugin.config, undefined, 'the bundle layer carries no configuration; the profile supplies stateDir/homeRepo')
 })
 
-for (const preset of ['hub-bot-router', 'hub-bot-owner']) {
+test('documented Hub-only IM profile disables only the broad session commands', async t => {
+  const readme = readFileSync(join(here, '..', 'README.md'), 'utf8')
+  const example = readme.match(/```yaml\n(- id: im-session-commands\n[\s\S]*?)```/)
+  assert.ok(example, 'the IM profile must document its session-command override')
+  const entries = [
+    { id: 'im', name: '@deepseek-ai/dsh-im' },
+    { id: 'im-session-commands', name: '@deepseek-ai/dsh-im-session-commands' },
+    { id: 'im-connector', name: '@deepseek-ai/dsh-im-connector' },
+  ]
+  const rows = await patched(example[1], entries)
+  if (!rows) { t.skip(SKIP_REASON); return }
+  assert.deepEqual(rows, [entries[0], { ...entries[1], disabled: true }, entries[2]])
+})
+
+for (const preset of ['hub-bot-router']) {
   test('preset ' + preset + ': fully read-only (no write/command tools), no person-facing tools', async t => {
     const rows = await patched()
     if (!rows) { t.skip(SKIP_REASON); return }
@@ -71,10 +84,8 @@ for (const preset of ['hub-bot-router', 'hub-bot-owner']) {
     assert.match(config.description, /完全只读：无写文件与命令执行工具/, 'issue #64 AC: owners are fully read-only — and with no shell row the claim is true')
     assert.equal(typeof config.order, 'number')
     const plugins = config.plugins
-    // The file tools only read.
-    assert.deepEqual(named(plugins, '@deepseek-ai/dsh-tool-fs'), [{ write: false, edit: false }])
-    // What an owner needs: instructions, time context, read-only files, skills, compaction.
-    for (const name of ['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-tool-skill',
+    assert.equal(named(plugins, '@deepseek-ai/dsh-tool-fs').length, 0, 'L1 cannot scan repositories')
+    for (const name of ['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context',
       '@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-compaction-tool-result-pruner']) {
       assert.ok(named(plugins, name).length > 0, 'preset ' + preset + ' keeps ' + name)
     }
@@ -95,6 +106,22 @@ for (const preset of ['hub-bot-router', 'hub-bot-owner']) {
     }
   })
 }
+
+test('workspace owner has the native standard SuperAgent tools and the Hub Bot owner tools', async t => {
+  const rows = await patched()
+  if (!rows) { t.skip(SKIP_REASON); return }
+  const owner = presetOf(rows, 'hub-bot-owner')
+  const standardPath = join(dirname(runtimeRequire.resolve('@deepseek-ai/dsh-web-app/package.json')), 'presets', 'standard.patch.yml')
+  const standardRows = await patched(readFileSync(standardPath, 'utf8'))
+  const standard = presetOf(standardRows, 'standard')
+  const names = new Set(flat(owner.plugins).map(row => row.name))
+  for (const row of flat(standard.plugins)) {
+    if (row.name === '@deepseek-ai/dsh-persona') continue
+    assert.ok(names.has(row.name), 'workspace owner keeps standard capability ' + row.name)
+  }
+  assert.equal(named(owner.plugins, 'dsh-hub-bot/owner-tools').length, 1)
+  assert.equal(named(owner.plugins, '@deepseek-ai/dsh-tool-fs')[0]?.write, undefined)
+})
 
 test('router preset carries router-tools, owner preset carries owner-tools, never crossed (#64/#65)', async t => {
   const rows = await patched()

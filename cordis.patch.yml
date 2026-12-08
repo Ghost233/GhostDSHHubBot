@@ -5,9 +5,9 @@
     - id: hub-bot
       name: dsh-hub-bot
     # The L1 routing owner's agent preset. Issue #64 AC: an owner is FULLY read-only — no write-file and no
-    # command-execution tools at all; every act of doing belongs to an L3 worker session. Left out: shell and jobs,
+    # command-execution or file tools; execution belongs to the selected workspace owner. Left out: shell and jobs,
     # anything that asks or shows a person something (ask_user_question, present), profile changes, scheduling,
-    # goals, plans, workflows, web fetch, file search, file writes. The five L1 tools (list_owners / create_owner /
+    # goals, plans, workflows, web fetch, file search, file writes. The L1 tools (list_owners /
     # route_to_owner / query_tasks / reply_source) and the router persona ship as a STATIC plugin row
     # (dsh-hub-bot/router-tools): a custom preset's tool surface is a mounted subtree (dsh-agent-preset-registry
     # mountPreset) that runtime decoration from the root plugin cannot reach — the stage-1 review proved it.
@@ -26,16 +26,6 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          # The file tools only read: every write belongs to an L3 worker session.
-          - id: tool-fs
-            name: '@deepseek-ai/dsh-tool-fs'
-            config:
-              write: false
-              edit: false
-          - id: skill-filesystem
-            name: '@deepseek-ai/dsh-skill-filesystem'
-          - id: tool-skill
-            name: '@deepseek-ai/dsh-tool-skill'
           # The L1 tools + router persona, registering from inside the preset's mounted tool subtree.
           - id: hub-bot-router-tools
             name: dsh-hub-bot/router-tools
@@ -56,15 +46,14 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-    # The L2 owner agent preset (repo/dir/scratch owners). Same fully-read-only base; the L2 session-management tools
-    # (search/read/inject/create_session, fork_session #69 确认流程, report, escalate) arrived with task-3 as a
-    # static plugin row of this preset — the mounted-subtree finding rules out runtime injection here too.
+    # L2 workspace owner uses the official alpha.4 Standard tool composition. Its Hub Bot persona and tools
+    # retain source authorization, task attribution, and managed native-session access.
     - id: hub-bot-owner-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: hub-bot-owner
-        name: hub-bot 负责人（L2 执行管理·负责人专用）
-        description: L2 负责人专用，不供手动选择。完全只读：无写文件与命令执行工具；会话管理工具以静态插件行接入。
+        name: hub-bot 工作区负责人（L2·负责人专用）
+        description: L2 工作区负责人专用，不供手动选择。使用 DSH Standard 完整工具，遵守工作区归属与用户授权。
         order: 91
         plugins:
           - id: agent-instructions
@@ -73,19 +62,56 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
             config:
-              write: false
-              edit: false
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
-          # L2 会话管理工具（spec #65，含 #69 fork_session：fork 只发起确认，确认后代码执行）与负责人 persona：
-          # 静态行进 preset 挂载子树，机制同 router-tools。
           - id: hub-bot-owner-tools
             name: dsh-hub-bot/owner-tools
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                    Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                    The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                    Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                    Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                    When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
           - id: compaction
             name: cordis:group
             group: true
@@ -103,3 +129,54 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true

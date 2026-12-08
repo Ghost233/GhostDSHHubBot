@@ -52,6 +52,21 @@ function fixture() {
   }
 }
 
+test('ordinary native observations remain traceable without inflating the incoming trigger backlog', t => {
+  const f = fixture()
+  t.after(() => f.cleanup())
+  const at = f.router.now()
+  const observation = { state: 'idle', cursor: 13, at, triggerRef: 'native-watch:fixture:1' }
+  const source = { kind: 'native-watch', timerId: 'fixture', sessionId: 'fixture-X', originSessionId: 'fixture-L2' }
+  f.store.db.prepare('INSERT INTO trigger (id, value, at) VALUES (?, ?, ?)').run(observation.triggerRef,
+    JSON.stringify({ id: observation.triggerRef, kind: 'native-watch', source, observation, at }), at)
+  f.advance(10 * 60_000)
+  const overview = buildOverview({ store: f.store, registry: f.registry, now: f.router.now })
+  assert.equal(overview.unprocessedTriggers, 0)
+  assert.deepEqual(overview.recentTriggers, [])
+  assert.deepEqual(readMessageDetail(f.store, observation.triggerRef).observation, observation)
+})
+
 test('settings patch applies whitelisted keys live and returns the storable overlay', () => {
   const config = baseConfig()
   const overlay = applySettingsPatch(config, {
@@ -70,6 +85,30 @@ test('settings patch applies whitelisted keys live and returns the storable over
     reporting: { auto: true, intervalMs: 5000 },
     github: { enabled: false, intervalMs: 60000, loginAllowlist: ['ghost', 'hub-bot-app'] },
   }, 'the overlay is exactly the validated patch — restart replays it onto the profile config')
+})
+
+test('official Feishu workspace bindings replace the whole list, persist on restart, and do not grant legacy intake', t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'hub-bot-im-settings-'))
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+  const profile = { stateDir, homeRepo: '/tmp/fixture', feishu: { enabled: true, imSourceId: 'official' } }
+  const config = resolveConfig(profile)
+  assert.equal(Object.hasOwn(buildSettingsView(config).feishu, 'workspaceBindings'), false)
+  const alpha = { botId: 'lark:cli_fixture', tenantKey: 'test-tenant', chatId: 'oc_alpha', workspaceId: 'alpha' }
+  const beta = { ...alpha, chatId: 'oc_beta', workspaceId: 'beta' }
+  const save = patch => applySettingsPatch(config, { feishu: { workspaceBindings: patch } }, applied => {
+    saveSettingsOverlay(stateDir, mergeSettingsOverlay(loadSettingsOverlay(stateDir), applied))
+  })
+  assert.throws(() => applySettingsPatch(baseConfig(), { feishu: { workspaceBindings: [alpha] } }), /official imSourceId/)
+  assert.throws(() => save([alpha, { ...beta, tenantKey: 'wrong' }]), /one bot and tenant/)
+  assert.throws(() => save([alpha, { ...beta, chatId: 'oc_alpha' }]), /duplicate group/)
+  assert.deepEqual(loadSettingsOverlay(stateDir), {})
+  save([alpha, beta])
+  const reopened = resolveConfig(profile)
+  applySettingsOverlay(reopened, loadSettingsOverlay(stateDir))
+  assert.deepEqual(buildSettingsView(reopened).feishu.workspaceBindings, [alpha, beta])
+  save([])
+  applySettingsOverlay(reopened, loadSettingsOverlay(stateDir))
+  assert.deepEqual(buildSettingsView(reopened).feishu.workspaceBindings, [])
 })
 
 test('settings patch rejects unknown sections and keys (typos cannot pass silently)', () => {
@@ -96,6 +135,18 @@ test('a GitHub switch only changes after the entire patch is validated and persi
   })
   assert.equal(config.github, github)
   assert.equal(github.enabled, false)
+})
+
+test('the GitHub intake switch is visible, validated and atomically persisted', () => {
+  const config = baseConfig()
+  assert.equal(buildSettingsView(config).github.intakeEnabled, false)
+  assert.throws(() => applySettingsPatch(config, { github: { intakeEnabled: true, intervalMs: 1 } }), /github.intervalMs/)
+  assert.equal(buildSettingsView(config).github.intakeEnabled, false)
+  assert.throws(() => applySettingsPatch(config, { github: { intakeEnabled: true } }, () => { throw new Error('disk full') }), /disk full/)
+  assert.equal(buildSettingsView(config).github.intakeEnabled, false)
+  assert.deepEqual(applySettingsPatch(config, { github: { intakeEnabled: true } }), { github: { intakeEnabled: true } })
+  assert.equal(buildSettingsView(config).github.intakeEnabled, true)
+  assert.throws(() => applySettingsPatch(config, { github: { intakeEnabled: 'true' } }), /must be a boolean/)
 })
 
 test('settings patch validates values: slots >= 1, github interval >= 30s, allowlists are string arrays', () => {

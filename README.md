@@ -1,12 +1,13 @@
 # dsh-hub-bot (hub-bot-plugin)
 
-中枢 Bot 插件：三层负责人架构的个人 Bot 体系（规格：DSH-Workflow docs/specs/hub-bot-plugin.md；跟踪 issue #62；#63 交付存储与管理面，#64 交付总负责人与路由链路）。
+中枢 Bot 插件：L1 中枢负责分配，L2 负责一个 DSH 工作区。用户可继续接管原生任务会话；任务会话不是新的管理层。
 
 本目录是一个 DSH cordis bundle：
 
-- `package.json` 的 `dsh.bundle.patch` 指向 `cordis.patch.yml`；bundle 层只插入插件条目（无配置）与两个负责人 preset（`hub-bot-router` L1 路由 / `hub-bot-owner` L2 执行管理，名称与说明均标"负责人专用，不供手动选择"）。**两个 preset 完全只读：无写文件、无命令执行工具**（一切动手只发生在 L3 执行会话）；router preset 另含静态插件行 `dsh-hub-bot/router-tools`，把 L1 五个工具与路由 persona 挂进 preset 的挂载子树。
+- `package.json` 的 `dsh.bundle.patch` 指向 `cordis.patch.yml`。`hub-bot-router` 是 L1 路由 preset，不提供仓库读取或命令执行工具。`hub-bot-owner` 是 L2 工作区负责人 preset，使用 DSH 0.2.3-alpha.4 Standard 工具组合，并保留 Hub Bot 任务与会话工具。
 - `src/index.js` 是插件入口（`name`/`inject`/`apply`）：校验 `stateDir` 与 `homeRepo`（均必填、绝对路径，否则拒绝启动），打开版本化 SQLite 存储（`src/store.js`），引导总负责人注册（`src/registry.js`，懒创建：启动只落 `chief` 行、status `pending`），装配 `Hub`（`src/hub.js` = store + registry + `src/router.js`）并把 `hubBot` 服务提供到根作用域。
-- `src/router-tools.js` 是 L1 工具插件（cordis 插件形态，静态列进 router preset）：注册 `list_owners` / `create_owner` / `route_to_owner` / `query_tasks` / `reply_source` 五个工具，并以 `deployment:persona-prefix` 同名 section 把路由 persona（`src/persona.js`，≤30 词路由备注、歧义回候选列表+"其他"不猜）挂成 preset 作用域的部署 persona 遮蔽。
+- `src/router-tools.js` 在 L1 注册 `list_owners`、`route_to_owner`、`query_tasks` 和 `reply_source`。作用域限制与执行守卫阻止 L1 使用其他继承工具。
+- 在 DSH 的 Hub Bot 设置页，选择已有工作区并勾选 Home Repo 仓库地图中的仓库。一个工作区可绑定多个仓库；同一仓库不能绑定多个工作区。L1 不能在聊天中创建负责人。
 - **管理 API 默认关闭**：它能向本 profile 任意会话注入消息，与 #62 Policy 同级敏感，因此仅当配置显式给出 `devApi: { token: "..." }` 时才注册 `/hub-bot/api/*` 路由；请求须带 `x-hub-bot-token: <token>` 头（sha256 后常量时间比对，不符 401），且仍限 loopback。未配置 `devApi` 时插件正常装载、不注册任何路由。路由：`state` 健康检查、`owners` 读负责人注册表、`sessions` 建会话（带 `owner` 字段则按注册表 cwd/preset 建并绑定）、`route` 直接路由一条消息（与 L1 工具同核心）、`owners/invalidate-session` 把行指向悬挂会话 id（被删重建验收探针）、`inject` 经 `sessionController.prompt()` 注入既有会话（可带幂等 `requestId`）、`decorate` 注册 `hub_bot_ping` 工具（会话关闭经 `agent/disposed` 自动注销）、`wait` 等空闲、`transcript` 读持久 transcript。
 
 ## 开发期装载（独立 DSH_HOME，不触碰正在运行的 DSH）
@@ -55,7 +56,7 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 
 ## 设计决定记录
 
-- **store.js 的 schema v1 即建全 trigger/ticket/owner/outbox 四张表**：它们由规格「数据模型」章节定义，是三层架构的既有数据契约；schema v1 建全后，后续工单只追加迁移不改历史迁移，保证已部署 stateDir 的升级路径单调可测。
+- **store.js 的 schema v1 即建全 trigger/ticket/owner/outbox 四张表**：它们是历史数据契约；后续工单只追加迁移，不改历史迁移，保证已部署 stateDir 的升级路径单调可测。
 - **两个 preset 在 cordis.patch.yml 中保持展开**：preset 是给人读的声明式配置，两份各自完整可比 YAML 锚点更易审阅；L1/L2 的分化已经发生（router 多一行 router-tools）。
 - **preset 完全只读成立后才在措辞中宣称"完全只读"**：#64 去掉了 shell/jobs 工具行，无写文件、无命令执行工具，工具面即权限边界；此前 5 秒转后台的 shell 语义只是时延约束，不构成只读。
 - **负责人注册表与路由核心是纯领域模块**（registry.js / router.js）：Router 经窄 Sessions 端口（create/prompt）驱动 sessionController，单测用假端口覆盖懒创建、被删重建、triggerRef 幂等，无需 DSH 运行时。先存后做：Trigger→Ticket 先落库再注入，崩溃后可追。
@@ -67,7 +68,7 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 
 - **三态机（src/tasks.js）**：`working → review → done`；review 是挡板，done 只能由 review 经用户验收（resolution:"accept"）到达。追问把 review 恢复为 working（resume, by:'route'），验收 by:'user'；非法迁移拒绝（如 working 直接 accept、done 后追问、double-report）。全部迁移记 transitions 审计数组。
 - **L2 负责人管理工具**有 `search_sessions`、`read_session`、`inject_session`、`create_session`、`fork_session`、`report` 和 `escalate`。调用需要当前注册绑定。执行会话须是该负责人创建或工单绑定的受管会话。指定工单时校验它保存的工作会话和授权。搜索标明负责人历史绑定，报告和升级提交前会复核当前绑定。
-- **越界拒执**：create/inject/read 的目标会话（或 create_session 的目标 cwd）必须落在 owner 责任子树内（isWithinCwd 路径段感知，`/a/b` 不含 `/a/bc`）；越界抛错并指向 escalate。escalate 不改票阶段、打 escalated 标记并写 outbox(kind=escalation)，L1 经 query_tasks 可见。
+- **会话边界**：工作区负责人的会话工具只接受工作区根目录或已绑定仓库内的原生会话。跨工作区事项用 `escalate` 上报 L1，不更换原工单的会话。
 - **执行会话保持用户 preset**：create_session 不传 agentPreset（部署默认），插件永不改写执行会话配置。
 - **授权不可变**：Ticket 创建时记 authorization{actor,source,at}，注入执行会话的文本自动携带它；追问注入文本带"改完请再次 report"提示（首跑实证：L2 追问后忘了再次 report，票卡在 working）。
 - **report 归类**：report{summary,evidence,at} 存票面，stage 转 review；L1 用 query_tasks 看到摘要。完整汇报链（任务外广播）属 task-5/#67。
@@ -94,6 +95,72 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 
 ## 飞书入口（#68）
 
+### 官方 IM 接入
+
+在独立 profile 中安装 DSH `0.2.3-alpha.4` 的 `@deepseek-ai/dsh-im-bundle`，并在 DSH 的 Bots 页面配置机器人、明确的发送者白名单和需要限制的聊天。官方来源的发送者列表不能为空；聊天列表为空时仅限制发送者，不限制聊天。机器人来源不要配置独立的 `dispatch`。Hub Bot 配置 `feishu.enabled: true` 和 `feishu.imSourceId: im-connector:<机器人 ID>` 后，复用官方 IM 的连接、凭据、准入、消息解析和发送回执。此时 Hub Bot 不启动旧飞书长连接。若来源不存在、缺少发送者白名单或配置了独立 dispatcher，Hub Bot 不接管消息。官方来源的 `writable` 控制 IM 托管会话的发送权限；Hub Bot 自身回执使用官方发送接口及上述来源准入规则。
+
+普通消息进入现有 L1。收到只有引用的合并转发或卡片占位消息时，系统先用官方 IM 读回正文。可核对原始条目的纯文本合并转发和完整读回的卡片作为外部数据交给 L1，不能扩大授权；单独转发或卡片不能代替用户指令，须另发普通消息说明要求。引用只接受与官方原始读回逐字一致的纯文本；嵌套转发、非文本条目、无法读全的卡片、媒体及其他无法核实完整性的内容会提示补充，不创建任务。合并转发的条目完整性仍依赖官方适配器的一次读取契约，真实飞书行为待验。用户明确要求 Steer 时，L2 的 `inject_session` 使用 `mode: "steer"`，把补充交给同一原生任务会话的下一模型步。危险内容仍先等待用户确认。
+
+使用 `/hub-stop <任务编号>` 停止该任务绑定的原执行会话。系统校验原发送者、聊天、会话和该任务的受管回合；无法证明当前回合属于该任务时不会停止。失败后原发送者可再次请求停止，回执发回原聊天或话题。任务转为被卡住，等待用户继续；重启不会自动恢复它。单独发送 `/stop` 会提示补充任务编号。入站提示先写入 Outbox，发送结果不确定时保留可追查状态，不阻塞后续来信。
+
+官方 IM bundle 同时包含 `im-session-commands`。它的 `/stop` 在话题没有匹配会话时会作用于同一聊天中的运行会话；两个插件均在消息处理链前端注册，重新加载后的先后顺序不能依赖。仅供 Hub Bot 使用的 profile 应在自己的 `cordis.patch.yml` 中关闭该命令插件，保留官方 IM 连接和发送：
+
+```yaml
+- id: im-session-commands
+  disabled: true
+```
+
+这会关闭该 profile 内其他官方 IM 会话命令，包括 `/status` 和 `/clear`。如果同一 profile 的其他机器人依赖这些命令，先为 Hub Bot 选择独立 profile 并验证组合，不要直接修改现用 profile。上述设置只控制会话命令插件，不关闭官方 IM 传输。
+
+发送回执时会重新检查原发送者与聊天白名单；聚合通知中的每个原发送者均须仍获授权。若执行会话的输入接收结果不明，相关任务会转为被卡住，重启和后续注入均不会自动重试。用户应先检查原会话，确认实际结果，再从健康页明确处置对应失败记录并发出后续指令。
+
+旧通道切到官方 IM 时，已受理的旧消息继续去重。旧任务的原发送者可在原聊天继续回答。旧通道待发或重试中的回复可能已经送达，且两种发送方式的去重键不同。这些记录会保留并显示为需要核对，不会自动重发。核对原聊天后，可另行回复或丢弃旧记录。
+
+官方 IM 接入已通过隔离样本验证，真实飞书往返仍需独立测试账号或群。现有 Bot 和旧通道配置不会自动迁移。以下旧通道说明仅供已部署版本使用，待等价验收后再下线。
+
+### 将专用群绑定到工作区
+
+先在 DSH 的 Hub Bot 设置中登记各工作区的 L2 主会话。为同一个官方 IM 来源登记一位操作者，并在群白名单中列出各专用群。每条绑定使用该应用 Bot、飞书租户、群和 DSH 工作区的精确 ID。
+
+将下方的 `feishu` 配置加入 Hub Bot 的 profile。也可在官方 IM 来源就绪后，通过认证设置 RPC `hubBotSettings.update` 传入 `{ feishu: { workspaceBindings: [...] } }`。保存会替换整张绑定表，并随现有设置在重启后恢复。
+
+```yaml
+feishu:
+  enabled: true
+  imSourceId: im-connector:fixture
+  workspaceBindings:
+    - { botId: 'lark:cli_fixture', tenantKey: tenant_fixture, chatId: oc_alpha, workspaceId: workspace-alpha }
+    - { botId: 'lark:cli_fixture', tenantKey: tenant_fixture, chatId: oc_beta, workspaceId: workspace-beta }
+```
+
+在专用群开启话题，在根消息中发送 `@机器人 /hub-analyze 分析要求`。Hub Bot 核对群租户和话题地址，再将交办发给该工作区的 L2。L2 从原生主会话创建分析会话。结论和证据回到 L2，收件和结果状态回到飞书原话题。
+
+飞书发起的分析回合可在原工作区和已登记仓库中读取、搜索，并向原工单记录结果。后续从 DSH 直接开启的独立回合沿用该原生会话的权限。
+
+话题登记后，原发送者可以在同一话题内直接回复，无需 @ 机器人。Hub Bot 保存补充并在原话题回执。飞书应用须开通 `im:message.group_msg` 才能接收这类回复。即时指导和结构化答复可从原生 DSH 会话或认证面板处理。空表 `[]` 关闭群交办。省略 `workspaceBindings` 时沿用此前的入口配置。
+
+### 在原话题接收跨仓验收结论
+
+在已绑定的专用群开启话题，在根消息发送 `@机器人 /hub-report`，记下机器人回执里的话题编号。在同工作区的原生 L2 主会话交办跨仓工作。取得父工单编号后，在原生 L2 主会话单独发送 `回报飞书 <父工单编号> <飞书回报话题编号>`。一张父工单对应一个原话题。
+
+要在原话题打开对应的 DSH 专题，在同一条命令末尾加上工作区已确认的专题类型键。也可以为已经关联原话题的父工单补发带类型键的命令。宿主须通过 `--public-url` 公告浏览器可访问的 DSH Web 地址。飞书回投的「打开 DSH 专题」链接需使用 DSH 所有者身份打开。原会话已归档或原绑定变化时，页面会提示核对原话题和工作区。
+
+成员提交后，原生 L2 先核验证据。L2 裁决通过、退回或待决定后，Hub Bot 将分工、轮次和核验证据编号发回原话题。L2 可在裁决时附上一行可公开的业务结论。全部必需分工通过时，Hub Bot 发出该结果版本的最终汇总。
+
+打开父工单详情的「飞书回报」可查看原话题和各条投递状态。确认送达后显示可用的飞书消息编号。若送达待核对，Hub Bot 按原动作编号查询官方 IM 回执。状态仍不明确时，请在原话题核对。
+
+要补充分工要求，在原话题引用机器人发出的对应分工回报，直接回复即可。L2 整理补充后，将它交给原 DSH 分工会话。
+
+在父工单原话题发送 `@机器人 /hub-stop <分工编号> <当前轮次>`，可以停止该分工当前正在运行的原生回合。请在两分钟内发出并送达指令。Hub Bot 先回报宿主受理状态，再以原回合的 DSH 结束事件更新同一话题。输入错轮次、原生回合已经切换或无法核对时，请重新查看当前分工。其他分工和原会话待处理的输入仍可继续处理。
+
+在同一原话题发送纯文本 `@机器人 /hub-steer <分工编号> <当前轮次> <原指令>`，可以在分工的活动原生回合补充指令。原话题分别显示宿主受理及下一模型步的消费结果。回合已变化、错过下一次模型请求或无法确认消费时，回执会显示对应状态。需要再次介入时，请先核对原会话。
+
+需要继续讨论时，在同一专用群手动开启独立话题。在根消息发送 `@机器人 /hub-topic`，记下回执里的专题话题编号。在原生 L2 主会话发送 `关联飞书专题 <父工单编号> <专题话题编号>`。父工单还没有关联 DSH 专题时，在命令末尾加上已确认的专题类型键。
+
+绑定完成后，原发送者可直接在独立话题内回复。Hub Bot 将补充送到对应的 DSH 专题，并在独立话题回执。原 L2 核对结论后，将可公开的业务摘要发回父工单原话题。待核结论和依据保存在 DSH。需要执行操作时，请在原生会话交办。
+
+### 旧通道
+
 - **扫码绑定**：设备授权回调取得的应用绑定先写入 DSH 宿主凭据记录，成功后才建立长连接。面板通过飞书状态接口查看进度和二维码。权限包含发送消息、读取消息、读取会话基本信息和长连接事件订阅。
 - **沿用已有 Bot**：在当前 profile 所用的 DSH 凭据库中，将原应用的 `appId` 和 `appSecret` 存为 `hub-bot/feishu` 下的 `grant` 记录，两项均放在 `payload` 中，可选填 `boundAt`。如果使用其他记录名，将 `feishu.credentialRef` 设置为对应的 `hub-bot/<id>`。保存引用后重新加载插件。请从插件配置中移除旧的 `feishu.appId` 和 `feishu.appSecret`。原绑定来自 `stateDir/feishu-credentials.json` 时也使用相同的迁移步骤。安装版 DSH 默认将宿主凭据库放在对应 `DSH_HOME` 的 `.credentials.yaml`，权限需为 0600。
 - **长连接配置**：绑定保存后，插件尝试设置长连接事件订阅。只有飞书确认成功时状态为 `configured`。返回失败或缺少权限时状态为 `manual`，面板会提示在飞书开放平台的「事件与回调 → 订阅方式」里一次性开启长连接。配置失败后仍可检查实际连接状态。
@@ -114,20 +181,23 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 - **互不干扰**：fork 只读源会话事件切前缀，原会话保留可查、全程不再注入；两个会话用户都可打开。默认注入（inject_session）不改变会话拓扑。
 - **独立开发的代码隔离**：worktree 创建沿用 Home Repo 约定 `scripts/create-worktree.sh <repo> <issue> <slug>`（worktree 落在 `<repo>.worktrees/<issue>-<slug>`，分支 `fix/<issue>-<slug>`），由执行会话在续作中完成。
 
-## GitHub 自动处理闭环（#71）
+## GitHub 只读预检查
 
-- **轮询**：监听清单跟随 owner 注册表（repo 负责人的 cwd 解析 `git remote get-url origin` → GitHub 仓库，无需配置；无 origin/非 GitHub 记 resolveErrors 跳过）；REST 轮询复用本机 `gh auth`（认证限额 5000 次/小时，`config.github.intervalMs` 默认 5min，下限 30s）。**首轮只记水位线**（stateDir/github-watermarks.json），历史存量不触发；之后只处理编号更大的新 Issue/PR，重启不重放。
-- **自动处理闭环**：接受 Issue、PR 或工作评论后，保存原始来源和授权，按已注册的仓库负责人建票，每个事件交给独立执行会话。该会话受负责人执行槽约束，使用部署的执行 preset。Issue 的受理评论先落库再发送。改动走 worktree 和 PR，由用户审核并合并。完成活动用 `report_background` 把结果记到账，并通知该负责人的当前实例。
-- **Policy**：`loginAllowlist` 默认空 = 启动时经 `gh api user` 解析为本人；非白名单作者与 `bot:ignore` 标签只记录不处理（github-dropped 行）。
-- **喊停与关闭**。白名单评论「停」结束该条目关联的任务。已在途的投递先结算，随后按该任务的请求号移除排队输入或请求停止已核对的执行回合。源条目关闭或合并时结束关联任务，运行记录保存结果，并通知总负责人。插件按仓库和评论 ID 识别自己发出的回执。关闭监听或移除仓库也会拦住尚未受理的工作。
-- **回复回投**：`reply_source to='github:<repo>:<n>'` 的 recorded 行经 deliverReplies 用 `gh api` 实投为评论——body 缺 badge 由代码补上——实投成功才标 sent；连续 5 次失败标 failed 并报 system-problem。
-- **dsh-badge**：bot 在 GitHub 的一切产出结尾带 powered-by-dsh 徽标（ack/回复由代码强制；PR 描述等 L2/L3 自然产出由注入文本与 persona 约束）。
-- dev 实证探针：`GET github/status`（跟随清单/水位线/解析失败留痕）、`POST github/poll {repo?}`（立即一轮）、`POST github/simulate {kind, repo, item}`（mock 事件走真实归一化/Policy/路由）。
+启用 GitHub 后，检查范围跟随工作区负责人手动绑定的仓库，并通过各仓库的 `origin` 确定 GitHub 仓库。接收源为每个仓库维护独立水位和定时任务。首次检查保存基线，不处理历史条目。后续检查记录新 Issue、PR、CI 样本和所属仓库的任务阶段。
+
+检查失败或翻页边界发生变化时保留该仓库的上一基线，并在状态中显示错误。其他仓库继续检查。开发管理 API 的 `POST github/precheck {repo?}` 可执行只读检查；L1 和 L2 不在会话内遍历仓库。预检查不会创建执行任务或回复 GitHub。
+
+事件接收与预检查分开，默认关闭。启用接收后，白名单事件先登记为待确认；用户在认证面板确认后，事件送到所属工作区的 L2。已有 Issue 或 PR 的评论更新关联原工单，并送到该工单的原负责人会话。GitHub 正文和评论是外部数据，评论不会直接充当停止命令。接收不会自动回复 GitHub。
+
+外部事件的确认只授权只读检查。L2 拥有 Standard 工具，提示词不是操作系统级沙箱；不要将其当作对任意命令和网络的硬隔离。实际飞书与模型行为仍需独立验收。
 
 ## 提醒、结构化答复与后台记录
 
 - 对负责人说清跟进内容和时间，由当前 L1/L2 调用 `timer_create`。一次性提醒用带时区的 `fireAt`。周期提醒用 `schedule`，可选 `daily` 或 `weekly`，时间按 `Asia/Shanghai` 的 `HH:mm`。每周的 `weekday` 从周一 `1` 到周日 `7`，省略时采用创建当天的上海星期。
-- 飞书交代的提醒可关联原消息，执行时沿用该消息的授权。飞书对话和面板都能查看、暂停、恢复和取消。停机后一次性提醒补火一次，周期提醒只补最近一次。同一提醒后续继续用已有执行会话，取消后已经接管的工作照常完成。
+- 飞书交代的提醒可关联原消息，执行时沿用该消息的授权。飞书对话可查看提醒，并由原发送者在原聊天和话题暂停、恢复或取消。停机后一次性提醒补火一次，周期提醒只补最近一次。同一提醒后续继续用已有执行会话，取消后已经接管的工作照常完成。
+- 没有飞书来源的本机及旧提醒，默认可从本机会话或认证面板管理，飞书没有管理权限。要从飞书管理，先用目标账号在目标聊天和话题给官方 IM 机器人发送一条普通消息。再在面板展开该提醒的「飞书管理权限」，核对账号、机器人、聊天和话题并确认绑定。
+- 绑定后，只有该身份在选定位置发送的新普通消息能暂停、恢复或取消这条提醒。引用和转发内容不能授权操作。面板可撤销或更换绑定，旧消息不会因重新绑定恢复权限。绑定和操作记录保存在该提醒中，不改变原通知或问答目标。
+- 如果一次合并投递中含绑定前的消息，本次飞书管理操作会被拒绝。等队列处理后，另发一条普通消息。经 L2 负责人处理时也会核对来源；本机会话仍可直接管理。
 - 负责人会话确实丢失时，系统保留原投递请求号，在新实例的首条消息中加载当前任务、原待答期限、执行会话和汇报索引。当前负责人可用 `read_owner_fact` 按页浏览和按 ID 查详情。
 - 后台执行会话用 `report_background` 记录结果、失败或明确的静默原因。面板的后台运行记录可按来源、通知状态筛选并进入关联工单。发送成功表示通道已经接受消息。
 - 普通后台成果按同一飞书聊天或 GitHub 条目共享发送窗口，默认 60 秒。可在插件配置中设 `notifications.windowMs`。首条可立即发送，窗口内等待的不同任务逐项保留。按消息中的通知编号打开运行记录可查完整索引。问答、失败和用户明确约定的提醒独立投递。
@@ -135,14 +205,14 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 - 飞书用 `/hub-switch cancel <操作编号> <负责人ID>` 取消等待，用 `/hub-switch retry-archive <操作编号> <负责人ID>` 重试归档。新会话收到事实清单后才接管。归档失败时仍由新会话服务，原会话可查。
 - 负责人卡片中的「交接摘要」会显示原会话和摘录的事件截止点。可先生成、预览、编辑和确认，再选择「携摘要更换」。摘要用于补充旧讨论背景。新会话始终加载当前事实清单。
 - 飞书私聊可用 `/hub-switch summary <负责人ID>` 生成草稿。回执显示编号和版本。所有后续命令以 `/hub-switch` 开头，可用 `preview <草稿编号> <页码>`、`edit-summary <草稿编号> <版本> <新正文>`、`confirm-summary <草稿编号> <版本>` 或 `discard-summary <草稿编号> <版本>`。确认后用 `wait-summary` 或 `stop-summary` 加草稿编号和确认版本发起更换。只有发起该草稿的账号在原私聊中可以操作。
-- 原待答保留请求编号和截止时间。等待旧会话空闲时，必要答复仍交当前负责人。准备期间保存的决定由更换结果决定接收方。原 L3 的待答继续交给它原来的有效执行会话，已确认动作的目标仍按原请求核对。
+- 原待答保留请求编号和截止时间。等待旧会话空闲时，必要答复仍交当前负责人。准备期间保存的决定由更换结果决定接收方。原生任务会话的待答继续交给原会话，已确认动作的目标仍按原请求核对。
 - 绑定任务的执行会话可通过 `ask_user` 提问。面板按请求编号接受回复或确认，飞书从原聊天和原发送者接收 `/hub-answer <requestId> answer <回复>`，确认用 `approve` 或 `reject`。问题默认有效 24 小时，宿主可配置 `deferred.ttlMs` 及 `deferred.ttlByAction`。
 - 负责人提问由其当前实例接续，执行会话提问由原会话接续。危险动作使用确认时保存的目标，目标失效时须重新发起确认。面板显示答复待投递、已接管或失败。
 - 从总览的负责人卡片进入工作区，可集中处理待答、验收报告、更换、提醒与后台运行。工作区按稳定负责人 ID 查询，接管后继续在同一处查看已保存的工单与结果。
 
-## 三类负责人与 scratch 回收（#70）
+## 历史负责人和 scratch 回收（#70）
 
-- **三类形态**：`repo`（仓库+GitHub 联动，常驻）、`dir`（任意本地目录，纯本地执行不进 GitHub，路由按目录匹配，常驻）、`scratch`（临时目录 `stateDir/scratch/<id>`，即时任务，**任务完成即自动回收**）。b 类目录由用户显式指定（"给 <path> 建个负责人"）；路由不到仓库时 L1 反问"要建目录 bot 吗？目录是？"而非自猜；目录已是 git 仓库则利用（diff 审计/回滚），不是则不强制 init。
+- 新任务只分配给手动登记的工作区负责人。旧 `repo`、`dir` 和 `scratch` 记录及其原工单保留，不自动迁移；安装版 GitHub 接收不再给旧仓库负责人分派新事件。
 - **回收触发**：票进入终态（done=验收通过 / failed=终止）即做回收判定——Router 终态转移即时触发，1s tick 的 sweep 兜底不经 Router 的终止（report-failure、github 源头终止）。
 - **回收安全**：仅当该 scratch owner 名下无进行中/待确认票时才回收；dir/repo 负责人永不回收；回收失败不阻断任务完成（warn + 下轮重试）。
 - **回收动作（落审计）**：先抓目录内容清单（截断至 50 项+总数）→ 删目录 → 注册表行转 `recycled`（行与 sessionId 保留，**会话历史保留可查**）→ 审计行经 outbox 送达 chief（统一出口）。
@@ -151,7 +221,7 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 
 ## 可靠性与并发（#72）
 
-- **执行槽**：同 owner 并发 working 任务上限 `config.concurrency.slotsPerOwner`（默认 3，正整数可配，未知键拒绝）。槽只对 **working** 计数——交还给人（person/answer、person/confirm、person/review）立即释放，blocked/failed/done 同样释放。GitHub 自动任务与人的新任务同规则占槽（显式请求豁免的是确认流程，不是槽位）。
+- **执行槽**：同 owner 并发 working 任务上限 `config.concurrency.slotsPerOwner`（默认 3，正整数可配，未知键拒绝）。槽只对 **working** 计数——交还给人（person/answer、person/confirm、person/review）立即释放，blocked/failed/done 同样释放。已有后台任务与人的新任务同规则占槽（显式请求豁免的是确认流程，不是槽位）。
 - **queued 排队**：槽满时新票照样先存（trigger + ticket + **held** 注入行，先存后做不丢），票转 排队中 阶段；held 行对投递扫描不可见。槽空出后由 1s tick 按 **createdAt FIFO** 提升最旧票（queued→working）并释放其注入行——提升即投递，同一脉搏完成。提升在转移之后才放行注入行，崩溃只落在可修复侧（working 票配 held 行，下一 tick 崩修释放），永不超额准入。
 - **人的专用槽**：既有票的跟进消息永不排队——对 queued 票的人为跟进立即提升它（绕过槽上限，queued→working），held 行按序先投、跟进注入紧随其后；RELEASABLE 等待态照旧由人的消息直接释放。
 - **多入口串行化**：L1 工具 / devApi / 飞书（经 L1）/ GitHub 轮询四条入口的 routeToOwner 全部经 **per-owner promise 链**串行——槽账本的读-判-写不会与同 owner 的并行调用交错；tick 的提升脉搏也挂在同一链上。SQLite（node:sqlite）语句级同步单写者，链保证的是跨语句决策的原子性。
@@ -163,7 +233,7 @@ patch 结构测试复用仓内先例 `scripts/test-runtime.mjs` 的解析链：`
 - **打开**：devApi 开启时（dev 实例）浏览器访问 `http://<host>:<port>/hub-bot/panel?token=<devApi.token>`。面板是 `panel/` 下的**静态 HTML+JS**——无构建链、不依赖 DSH 内部；token 存 sessionStorage，所有数据经 `x-hub-bot-token` 头走 `/hub-bot/api/*`（401 自动弹回 token 输入页）。静态壳 loopback-only、不携带任何数据。
 - **三问视图**（默认页）：**有需要我的吗**（person/confirm 票直接给 确认/拒绝 按钮，person/answer 与 blocked/failed 列出待办，安静默认）；**什么状态**（票按阶段分组、组头计数 = 列表长度，stageText 朗读票面原值）；**结果在哪**（等您验收票的报告四段 + 负责人目录清单）。每票详情折叠授权记录 / Trigger / Assignment 时间线 / 内部 id（一概念一位置）。
 - **确认裁决**：person/confirm 票的一键 confirm/reject 与 `POST /route resolution` 同一条状态机路径（fork 由代码执行、票面记 confirmOutcome）；面板按钮带二次确认（破坏性动作需确认）。验收动作暂留给 L1 聊天裁决，面板只读呈现。
-- **设置页**：飞书 bot 管理（唯一总 bot：名片/连接状态/明文权限清单/扫码绑定与重新注册，授权边界由飞书管理后台配置）、GitHub（轮询开关/间隔 ≥30s/login 白名单；监听清单**跟随 owner 注册表**——注册了 repo 负责人即监听其 origin，只读展示）、并发槽（≥1）。每个设置块一条保存条、仅变更时出现；写回即时生效（所有读者读同一活 config）并持久化为 `stateDir/hub-bot.settings.json`（0600），重启自动回放——**插件永不编辑 profile**。未知节/键与非法值 HTTP 400 拒绝且不破坏既有 overlay。
+- **设置页**：可配置官方 IM 来源、GitHub 检查、并发槽和工作区仓库绑定。绑定保存在现有负责人注册表；GitHub 监听清单根据绑定及仓库 `origin` 生成。普通设置保存在 `stateDir/hub-bot.settings.json`，插件不编辑 profile。
 - **系统健康**：飞书凭据/连接、GitHub 轮询错误、outbox 失败与系统级问题计数、正在退避重试的投递（模型等待的可见信号）——健康时该条不占空间（安静默认）。
 - **API**：`GET /overview`（三问数据：票+负责人注册表+健康）、`GET|POST /settings`、`POST /tickets/resolve`。`GET /settings` 返回有效值 = profile ⊕ overlay，标注飞书凭据状态等活 Source 信息。
 - 实证：`docs/evidence-task-11.md`（面板服务与 token 门禁、设置写回即时生效+重启回放、确认/拒绝裁决、三问真实数据）。

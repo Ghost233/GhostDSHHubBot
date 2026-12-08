@@ -17,7 +17,7 @@
  * 调用方回退到 cwd 创建（现状行为）——工作区是展示层增强，绝不阻塞注入主链路。
  */
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 /** chief 专属工作区在 homeRepo 内的默认相对位置（workspaces.chiefPath 可覆盖为任意绝对路径）。 */
 export const CHIEF_WORKSPACE_DIR = '.hub-bot/chief'
@@ -87,8 +87,13 @@ export class WorkspacePlacer {
 
   /** owner 仓库工作区（path = owner.cwd）；transient/scratch 与失败 → null。 */
   async ownerWorkspace(owner) {
-    if (!this.available) return null
     if (!owner?.cwd || owner.transient || owner.kind === 'scratch') return null
+    if (owner.kind === 'workspace') {
+      const found = this.registryList().find(w => String(w.id) === owner.workspaceId)
+      if (!found?.path || resolve(found.path) !== resolve(owner.cwd)) return null
+      return { workspaceId: owner.workspaceId, path: found.path, title: found.title ?? null }
+    }
+    if (!this.available) return null
     return await this.#ensure(owner.cwd, owner.workspace ?? null)
   }
 

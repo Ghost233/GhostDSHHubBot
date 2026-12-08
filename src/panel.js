@@ -14,8 +14,11 @@
  */
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync, unlinkSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
-import { normalizeStage, STAGE_TEXT } from './tasks.js'
-import { validateChiefModel } from './config.js'
+import { normalizeStage, STAGE_TEXT, readDivisions, crossRepoSummaryKey } from './tasks.js'
+import { readGitHubResult, readGitHubResultDelivery, validGitHubRepo, workspaceGitHubResultTarget } from './github-result.js'
+import { validateChiefModel, validateFeishuWorkspaceBindings } from './config.js'
+import { projectFeishuReportDelivery } from './owner-facts.js'
+import { projectTopicMemory } from './openviking.js'
 
 /** The overlay file holding panel-written settings (stateDir, 0600). */
 export const SETTINGS_FILE = 'hub-bot.settings.json'
@@ -35,8 +38,8 @@ const MIN_GITHUB_INTERVAL_MS = 30 * 1000
 const SETTABLE = {
   concurrency: ['slotsPerOwner'],
   reporting: ['auto', 'intervalMs'],
-  github: ['enabled', 'intervalMs', 'loginAllowlist'],
-  feishu: ['enabled'],
+  github: ['enabled', 'intakeEnabled', 'intervalMs', 'loginAllowlist', 'autoPublishRepos'],
+  feishu: ['enabled', 'workspaceBindings'],
   security: ['dangerousPatterns'],
   chief: ['model'],
   workspaces: ['enabled', 'chiefPath', 'chiefTitle', 'chiefWorkspaceId'],
@@ -113,6 +116,13 @@ function applyOne(config, section, key, value) {
     config[section].enabled = requireBoolean(value, section + '.enabled')
     return value
   }
+  if (section === 'feishu' && key === 'workspaceBindings') {
+    return validateFeishuWorkspaceBindings(value, config.feishu.imSourceId, SettingsError)
+  }
+  if (section === 'github' && key === 'intakeEnabled') {
+    config.github.intakeEnabled = requireBoolean(value, 'github.intakeEnabled')
+    return value
+  }
   if (section === 'github' && key === 'intervalMs') {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < MIN_GITHUB_INTERVAL_MS) {
       throw new SettingsError('github.intervalMs must be an integer >= ' + MIN_GITHUB_INTERVAL_MS + ' (30s) — 认证限额 5000 次/小时')
@@ -124,6 +134,14 @@ function applyOne(config, section, key, value) {
     const list = requireStringList(value, 'github.loginAllowlist')
     config.github.loginAllowlist = list
     return list
+  }
+  if (section === 'github' && key === 'autoPublishRepos') {
+    if (!Array.isArray(value) || !value.every(validGitHubRepo)) {
+      throw new SettingsError('github.autoPublishRepos must contain exact owner/repo names')
+    }
+    const repos = [...new Set(value.map(repo => repo.toLowerCase()))]
+    config.github.autoPublishRepos = repos
+    return repos
   }
   if (section === 'security' && key === 'dangerousPatterns') {
     // 危险命令黑名单 (spec「Policy」): 整表替换; 空数组 = 显式关闭兜底 (用户自己的选择, 与授权白名单同理)。
@@ -269,12 +287,15 @@ export function buildSettingsView(config, { feishuStatus, githubStatus } = {}) {
     },
     feishu: {
       enabled: config.feishu.enabled,
+      ...(config.feishu.workspaceBindings !== undefined && { workspaceBindings: config.feishu.workspaceBindings.map(binding => ({ ...binding })) }),
       status: feishuStatus ?? null,
     },
     github: {
       enabled: config.github.enabled,
+      intakeEnabled: config.github.intakeEnabled === true,
       intervalMs: config.github.intervalMs,
       loginAllowlist: [...(config.github.loginAllowlist ?? [])],
+      autoPublishRepos: [...(config.github.autoPublishRepos ?? [])],
       mentionHandle: config.github.mentionHandle ?? null,
       // 监听清单跟随 owner 注册表（只读展示）：githubStatus.followed 由 GitHubSource.status() 提供
       followed: githubStatus?.followed ?? [],
@@ -378,20 +399,22 @@ export function readMessageDetail(store, triggerId) {
   const record = store.db.prepare('SELECT value FROM trigger WHERE id = ?').get(triggerId)
   if (!record) return null
   const trigger = JSON.parse(String(record.value))
+  const github = trigger.kind === 'github-observed'
   const tickets = store.db.prepare("SELECT id, value FROM ticket WHERE json_extract(value, '$.triggerId') = ? ORDER BY rowid").all(triggerId)
   const ticketTriggers = new Map(tickets.map(ticket => [ticket.id, triggerId]))
   const ticket = tickets.length ? JSON.parse(String(tickets.at(-1).value)) : null
   const { row, unlinked } = indexMessageReplies(store, new Map([[triggerId, trigger]]), ticketTriggers)(trigger)
   const intakeRows = store.db.prepare(
     "SELECT value FROM outbox WHERE json_extract(value, '$.triggerId') = ? "
-    + "AND json_extract(value, '$.kind') IN ('inbox', 'stop', 'inject')",
+    + "AND json_extract(value, '$.kind') IN ('inbox', 'stop', 'inject', 'workspace-feishu-inbox', 'workspace-github-update')",
   ).all(triggerId).map(record => JSON.parse(String(record.value)))
   const delivery = pickQueueRow(intakeRows)
   return {
-    id: triggerId, message: storedMessage(trigger), at: trigger.at ?? null,
+    id: triggerId, message: github && trigger.source?.snapshot ? githubObservationText(trigger) : storedMessage(trigger), at: trigger.at ?? null,
     dropped: trigger.dropped ?? null, replyUnlinked: unlinked,
     intake: trigger.policy || delivery || trigger.intakeCohort ? {
-      disposition: delivery?.state === 'failed' ? 'failed' : intakeDisposition(trigger, ticket),
+      disposition: delivery?.state === 'failed' ? 'failed' : github && delivery?.state === 'sent' ? 'injected'
+        : github && !delivery ? 'recorded' : intakeDisposition(trigger, ticket),
       queueState: delivery?.state ?? null, lastError: delivery?.lastError ?? null,
       ...(trigger.intakeCohort && { cohort: {
         ...trigger.intakeCohort,
@@ -403,7 +426,17 @@ export function readMessageDetail(store, triggerId) {
       } }),
     } : null,
     reply: row ? { ...projectReply(row), sentAt: row.sentAt ?? null } : null,
+    ...(trigger.kind === 'native-watch' && { observation: trigger.observation, source: trigger.source, alertId: trigger.alertId ?? null }),
+    ...(github && { source: trigger.source, ticketId: trigger.ticketId ?? null, policy: trigger.policy }),
   }
+}
+
+function githubObservationText(trigger) {
+  const { repo, issueNumber, itemKind, url, snapshot, commentId } = trigger.source
+  const address = repo + ' · ' + (itemKind === 'pr' ? 'PR' : 'Issue') + ' #' + issueNumber
+  const state = snapshot.mergedAt ? 'merged' : snapshot.state
+  return [address, commentId ? '评论 #' + commentId : snapshot.title, state, snapshot.labels?.join(', '),
+    url, snapshot.body].filter(Boolean).join('\n')
 }
 
 /**
@@ -531,7 +564,7 @@ export function buildIntakePolicy(store, { now } = {}) {
 }
 
 const OVERVIEW_STAGES = new Map([
-  'person/answer', 'person/confirm', 'person/review', 'blocked', 'failed', 'working', 'queued', 'idle', 'done', 'canceled',
+  'person/answer', 'person/confirm', 'person/review', 'blocked', 'failed', 'working', 'external/ci', 'queued', 'idle', 'done', 'canceled',
 ].map((stage, index) => [stage, index]))
 
 function excerpt(text, limit) {
@@ -550,24 +583,94 @@ function compareTicketStage(a, b) {
   return (OVERVIEW_STAGES.get(a.stage) ?? OVERVIEW_STAGES.size) - (OVERVIEW_STAGES.get(b.stage) ?? OVERVIEW_STAGES.size)
 }
 
-function projectTicket(ticket, { trigger, owner, findAnswer, compact, listDir }) {
+function readFeishuReport(store, ticket) {
+  const { triggerId, at } = ticket.feishuReport
+  const trigger = readStoredRow(store, 'trigger', triggerId)
+  const origin = trigger?.source?.workspaceFeishu
+  const deliveries = store.db.prepare(`SELECT value FROM outbox
+    WHERE json_extract(value, '$.kind') = 'feishu-round-report'
+      AND json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.triggerId') = ?
+    ORDER BY rowid`).all(ticket.id, triggerId)
+    .map(({ value }) => projectFeishuReportDelivery(JSON.parse(String(value))))
+  const followups = store.db.prepare(`SELECT value FROM trigger
+    WHERE json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.source.workspaceFeishu.rootTriggerId') = ?
+      AND json_extract(value, '$.feishuFollowup.state') IS NOT NULL ORDER BY rowid`).all(ticket.id, triggerId)
+    .map(({ value }) => {
+      const { id, at, message, source, feishuFollowup } = JSON.parse(String(value))
+      return { triggerId: id, at, message, messageKey: source.imMessageKey, messageId: source.platformMessageId,
+        reference: source.feishuReference ?? null, ...feishuFollowup }
+    })
+  const { discussionTriggerId } = ticket.feishuReport
+  const discussion = discussionTriggerId && readStoredRow(store, 'trigger', discussionTriggerId)?.source?.workspaceFeishu
+  const discussions = discussion && store.db.prepare(`SELECT value FROM trigger
+    WHERE json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.source.workspaceFeishu.rootTriggerId') = ?
+      AND json_extract(value, '$.topicDiscussion.topicTicketId') IS NOT NULL ORDER BY rowid`).all(ticket.id, discussionTriggerId)
+    .map(({ value }) => {
+      const { id, at, source, topicDiscussion } = JSON.parse(String(value))
+      const intake = readStoredRow(store, 'outbox', 'out-hub-bot-workspace-feishu-topic-discussion-' + id)
+      const conclusion = readStoredRow(store, 'outbox', 'out-feishu-topic-conclusion-' + id)
+      return { triggerId: id, at, messageId: source.platformMessageId, sessionId: topicDiscussion.sessionId,
+        state: conclusion?.deliveryStatus ?? (topicDiscussion.result ? 'pending-review' : intake?.admissionState === 'admitting'
+          && intake.state === 'queued' ? 'unconfirmed' : intake?.state),
+        ...(conclusion && { operationId: conclusion.operationId, receipt: conclusion.receipt ?? null }) }
+    })
+  return { triggerId, at, origin: origin ? {
+    botId: origin.botId, tenantKey: origin.tenantKey, chatId: origin.chatId,
+    threadId: origin.threadId, rootId: origin.rootId,
+  } : null, deliveries, followups, ...(discussion && { discussion: { triggerId: discussionTriggerId,
+    threadId: discussion.threadId, rootId: discussion.rootId, replies: discussions } }) }
+}
+
+function projectTicket(ticket, { store, trigger, owner, findOutbox, compact, listDir }) {
   const stage = normalizeStage(ticket.stage)
   const message = ticket.routedMessage ?? (typeof trigger?.message === 'string' ? trigger.message : null)
   const deferred = ticket.deferred
   let answerDelivery = deferred?.outcome?.delivery ?? null
   if (answerDelivery?.state === 'queued') {
-    const row = findAnswer('out-answer-' + deferred.requestId)
+    const row = ticket.mechanism === 'topic-analysis' && ticket.topicWait?.requestId === deferred.requestId
+      ? findOutbox('out-' + ticket.topicWait.result?.requestId) : findOutbox('out-answer-' + deferred.requestId)
     if (!row) answerDelivery = { state: 'discarded' }
     else if (row.state === 'failed') answerDelivery = { state: 'failed', reason: row.lastError ?? null }
   }
   const report = ticket.report ?? null
+  const topic = ticket.mechanism === 'topic-analysis'
+  const memory = topic && !compact ? projectTopicMemory(ticket.id, ticket, findOutbox) : undefined
+  const roundHistory = topic && !compact ? (ticket.roundHistory ?? []).map(round => {
+    const historicalMemory = projectTopicMemory(ticket.id, round, findOutbox)
+    const historicalGitHub = readGitHubResultDelivery(store, ticket.id, round.resultVersion)
+    return { ...round, ...(historicalMemory && { memory: historicalMemory }), ...(historicalGitHub && { githubResult: historicalGitHub }) }
+  }) : undefined
+  const githubOrigin = workspaceGitHubResultTarget(owner, trigger)
+  const githubBinding = ticket.githubResult ?? (githubOrigin && { targets: [githubOrigin], primary: githubOrigin.url })
+  const divisions = ticket.divisionIds && readDivisions(store, ticket)
+  const summaryRow = !compact && divisions && ticket.resultVersion && findOutbox('out-' + crossRepoSummaryKey(ticket))
+  const summaryDelivery = !compact && divisions && ticket.resultVersion && {
+    resultVersion: ticket.resultVersion,
+    state: summaryRow?.state === 'queued' ? summaryRow.admissionState ?? 'queued' : summaryRow?.state ?? 'recorded',
+    ...(summaryRow?.lastError && { reason: summaryRow.lastError }),
+  }
+  const updatedAt = divisions?.reduce((latest, item) => item.updatedAt > latest ? item.updatedAt : latest, ticket.updatedAt)
   const attentionReason = stage === 'failed' ? ticket.failed?.reason
     : stage === 'blocked' ? ticket.escalated?.reason ?? ticket.confirmOutcome?.reason : null
   return {
     id: ticket.id, owner: ticket.owner, ownerLabel: owner?.workspace ?? ticket.owner,
     ownerSessionId: owner?.sessionId ?? null, stage, stageText: STAGE_TEXT[stage] ?? stage,
     message,
-    createdAt: ticket.createdAt ?? null, updatedAt: ticket.updatedAt ?? null,
+    createdAt: ticket.createdAt ?? null, updatedAt: updatedAt ?? ticket.updatedAt ?? null,
+    ...(divisions && { title: ticket.title, workspaceId: ticket.workspaceId,
+      ...(compact ? { divisionCount: divisions.length } : { divisions }) }),
+    ...(ticket.topicTypeKey && { title: ticket.title, workspaceId: ticket.workspaceId, topicTypeKey: ticket.topicTypeKey }),
+    ...(topic && { round: ticket.round ?? 1, topicSessionId: ticket.topicSessionId,
+      ...(!compact && { assignment: ticket.assignment ?? null, roundHistory,
+        topicWait: ticket.topicWait ?? null, topicHandoff: ticket.topicHandoff ?? null }) }),
+    ...(memory && { memory }),
+    ...(summaryDelivery && { summaryDelivery }),
+    ...(ticket.resultVersion && { resultVersion: ticket.resultVersion }),
+    ...(githubBinding?.primary && { githubResultLinked: true }),
+    ...(owner?.kind === 'workspace' && (['local-analysis', 'topic-analysis'].includes(ticket.mechanism) || divisions
+      || githubOrigin) && { canBindGitHubResult: true }),
+    ...(!compact && githubBinding && { githubResult: ticket.githubResult ? readGitHubResult(store, ticket) : githubBinding }),
+    ...(!compact && ticket.feishuReport && { feishuReport: readFeishuReport(store, ticket) }),
     recoveryPending: ticket.recoveryPending === true,
     ...(attentionReason && { attentionReason: compact ? excerpt(attentionReason, 240) : attentionReason }),
     authorization: compact ? null : ticket.authorization ?? null,
@@ -592,12 +695,19 @@ function projectTicket(ticket, { trigger, owner, findAnswer, compact, listDir })
 export function readTicketDetail({ store, registry, ticketId, listDir = listDirCapped }) {
   const ticket = readStoredRow(store, 'ticket', ticketId)
   if (!ticket) return null
-  return projectTicket(ticket, {
-    trigger: ticket.triggerId ? readStoredRow(store, 'trigger', ticket.triggerId) : null,
+  const detail = projectTicket(ticket, {
+    store, trigger: ticket.triggerId ? readStoredRow(store, 'trigger', ticket.triggerId) : null,
     owner: ticket.owner == null ? null : registry.get(ticket.owner),
-    findAnswer: id => readStoredRow(store, 'outbox', id),
+    findOutbox: id => readStoredRow(store, 'outbox', id),
     listDir,
   })
+  const ci = store.db.prepare(`SELECT id, json_extract(value, '$.source.ci') AS run,
+    json_extract(value, '$.source.historical') AS historical FROM trigger
+    WHERE json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.ownerId') = ?
+      AND json_extract(value, '$.source.event') = 'ci-update'
+    ORDER BY rowid DESC LIMIT 30`).all(ticketId, ticket.owner)
+  if (ci.length) detail.githubCi = ci.map(row => ({ triggerId: row.id, ...JSON.parse(row.run), historical: Boolean(row.historical) }))
+  return detail
 }
 
 function readStoredRow(store, table, id) {
@@ -612,17 +722,20 @@ function readStoredRow(store, table, id) {
 export function readOwnerWorkspace({ store, registry, ownerId, timers, runs, switchOperation }) {
   const registered = registry.get(ownerId)
   if (!registered) return null
-  const owner = projectOwner(registered)
+  const owner = {
+    ...projectOwner(registered),
+    ...(registered.kind === 'workspace' && { workspaceId: registered.workspaceId ?? null }),
+  }
   const rows = store.db.prepare(`
     SELECT ticket.value, trigger.value AS triggerValue FROM ticket
     LEFT JOIN trigger ON trigger.id = json_extract(ticket.value, '$.triggerId')
-    WHERE json_extract(ticket.value, '$.owner') = ?
+    WHERE json_extract(ticket.value, '$.owner') = ? AND json_extract(ticket.value, '$.parentTicketId') IS NULL
     ORDER BY ticket.rowid
   `).all(ownerId)
   const tickets = rows.map(({ value, triggerValue }) => projectTicket(JSON.parse(value), {
-    trigger: triggerValue ? JSON.parse(triggerValue) : null,
+    store, trigger: triggerValue ? JSON.parse(triggerValue) : null,
     owner,
-    findAnswer: id => readStoredRow(store, 'outbox', id),
+    findOutbox: id => readStoredRow(store, 'outbox', id),
     compact: true,
   })).sort(compareTicketStage)
   return {
@@ -643,20 +756,21 @@ export function readOwnerWorkspace({ store, registry, ownerId, timers, runs, swi
 
 export function buildOverview({ store, registry, health, now, listDir = listDirCapped, compact = false }) {
   const readAll = table => store.db.prepare('SELECT value FROM ' + table + ' ORDER BY rowid').all().map(r => JSON.parse(String(r.value)))
-  const triggerRows = readAll('trigger')
+  const triggerRows = readAll('trigger').filter(trigger => trigger.kind !== 'native-watch')
   const triggers = new Map(triggerRows.map(t => [t.id, t]))
   const owners = registry.list().map(projectOwner)
   const ownerById = new Map(owners.map(o => [o.id, o]))
   const outboxRows = readAll('outbox')
-  const answersById = new Map(outboxRows.filter(row => row.kind === 'deferred-answer').map(row => [row.id, row]))
+  const ticketOutbox = new Map(outboxRows.filter(row => ['deferred-answer', 'cross-repo-summary'].includes(row.kind)).map(row => [row.id, row]))
   const tickets = []
   const ticketTriggers = new Map()
   const ticketByTriggerId = new Map()
   const ticketValues = store.db.prepare('SELECT value FROM ticket ORDER BY rowid')
   for (const { value } of ticketValues.iterate()) {
     const ticket = JSON.parse(String(value))
-    const row = projectTicket(ticket, { trigger: triggers.get(ticket.triggerId), owner: ownerById.get(ticket.owner),
-      findAnswer: id => answersById.get(id), compact, listDir })
+    if (ticket.parentTicketId) continue
+    const row = projectTicket(ticket, { store, trigger: triggers.get(ticket.triggerId), owner: ownerById.get(ticket.owner),
+      findOutbox: id => ticketOutbox.get(id), compact, listDir })
     tickets.push(row)
     if (row.trigger) {
       ticketTriggers.set(row.id, row.trigger.id)
@@ -665,16 +779,18 @@ export function buildOverview({ store, registry, health, now, listDir = listDirC
   }
   tickets.sort(compareTicketStage)
   const replyFor = indexMessageReplies(store, triggers, ticketTriggers)
+  const ticketById = new Map(tickets.map(ticket => [ticket.id, ticket]))
   const generatedAt = (now ?? (() => new Date().toISOString()))()
   const nowMs = Date.parse(generatedAt) || Date.now()
   function projectTrigger(trigger) {
-    const ticket = ticketByTriggerId.get(trigger.id)
+    const github = trigger.kind === 'github-observed'
+    const ticket = ticketByTriggerId.get(trigger.id) ?? (github && ticketById.get(trigger.ticketId))
     const { row, unlinked, marker } = replyFor(trigger)
     const message = storedMessage(trigger)
     const age = nowMs - Date.parse(trigger.at ?? '')
     return {
       id: trigger.id, at: trigger.at ?? null,
-      kind: trigger.kind === 'github-dropped' || trigger.authorization?.source === 'github' ? 'github' : trigger.kind ?? null,
+      kind: github || trigger.kind === 'github-dropped' || trigger.authorization?.source === 'github' ? 'github' : trigger.kind ?? null,
       message: message?.length > 160 ? message.slice(0, 160) + '…' : message,
       dropped: trigger.dropped ?? null,
       injectedAt: trigger.injectedAt ?? null,
@@ -682,7 +798,7 @@ export function buildOverview({ store, registry, health, now, listDir = listDirC
       stage: ticket?.stage ?? null, stageText: ticket?.stageText ?? null,
       reply: row ? projectReply(row, 120) : null,
       replyUnlinked: unlinked,
-      unprocessed: !trigger.dropped && !marker && !ticket && !row && age > 5 * 60_000
+      unprocessed: !github && !trigger.dropped && !marker && !ticket && !row && age > 5 * 60_000
         && (!unlinked || Object.hasOwn(trigger, 'injectedAt')),
     }
   }

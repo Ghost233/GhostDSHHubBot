@@ -22,14 +22,15 @@ export const ACTIVE_STAGES = ['queued', 'working', 'person/answer', 'person/conf
 
 /** One digest line for one ticket: id + stageText 朗读 + the stored report facts, four segments when present. */
 export function factLine(ticket) {
-  const head = '- ' + ticket.id + '｜' + (STAGE_TEXT[ticket.stage] ?? ticket.stage)
+  const head = '- ' + ticket.id + (ticket.mechanism === 'topic-analysis' ? '｜第 ' + (ticket.round ?? 1) + ' 轮' : '')
+    + '｜' + (STAGE_TEXT[ticket.stage] ?? ticket.stage)
   const report = ticket.report
   if (report) {
     const sections = report.sections
     const tail = sections
       ? '结果：' + sections.result + '；变更：' + sections.changes + '；验证：' + sections.verification + '；风险：' + sections.risks
       : report.summary
-    return head + '｜' + tail
+    return head + '｜' + tail + (['local-analysis', 'topic-analysis'].includes(ticket.mechanism) && report.evidence ? '｜证据：' + report.evidence : '')
   }
   // 需要行动的阶段同样带上票面事实 — the mapping lives ONCE in tasks.stageDetail (单一映射源).
   const reason = stageDetail(ticket)
@@ -49,18 +50,26 @@ function readRow(raw) {
  * Append one report fact to the owner's wake digest (先存后做): the queued digest row carries every fact of
  * this wake; a fresh row starts after the previous one was delivered (wake ended).
  */
-export function recordReportFact(store, ownerId, ticket) {
+export function recordReportFact(store, ownerId, ticket, { workspaceResult = false } = {}) {
   const line = factLine(ticket)
+  const local = workspaceResult || ['local-analysis', 'topic-analysis'].includes(ticket.mechanism)
+  const to = local ? 'session:' + ticket.targetSession : 'dsh:session:chief'
+  const ticketId = local ? ticket.id : null
+  const round = ticket.mechanism === 'topic-analysis' ? ticket.round ?? 1 : undefined
+  const topicQuestionId = round !== undefined && ticket.stage === 'person/answer' ? ticket.deferred?.requestId : undefined
   const found = store.db.prepare('SELECT value FROM outbox').all()
     .map(readRow)
-    .find(row => row.kind === 'digest' && row.state === 'queued' && row.ownerId === ownerId)
+    .find(row => row.kind === 'digest' && row.state === 'queued' && row.ownerId === ownerId && row.to === to
+      && row.ticketId === ticketId && row.round === round && row.topicQuestionId === topicQuestionId)
   if (found) {
     const next = { ...found, bodyLines: [...found.bodyLines, line] }
     updateOutboxRow(store, next) // P1-2 收敛：同一个写者
     return next
   }
   return insertOutbox(store, {
-    ticketId: null, kind: 'digest', ownerId, to: 'dsh:session:chief',
+    ticketId, kind: 'digest', ownerId, to,
+    ...(round !== undefined && { round }),
+    ...(topicQuestionId && { topicQuestionId }),
     bodyLines: [line], state: 'queued', requestId: 'hub-bot-digest-' + randomUUID(),
   })
 }

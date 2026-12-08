@@ -46,6 +46,21 @@ test('registers itself under the hubBotSettings service key', async () => {
   assert.deepEqual(await ctx.hubBotSettings.read(), { workspaces: { enabled: true } })
 })
 
+test('topic link resolution is exposed to the DSH owner and gives a safe diagnostic for a stale link', async () => {
+  const calls = []
+  const { ctx, service } = makeService({ resolveFeishuTopicLink: async id => {
+    calls.push(id)
+    return id === 'bound-topic' ? { sessionId: 'fixture-topic' } : null
+  } })
+  assert.ok(remoteMethods(service).some(method => method.method === 'resolveFeishuTopicLink'))
+  assert.deepEqual(await service.resolveFeishuTopicLink('bound-topic'), { sessionId: 'fixture-topic' })
+  await assert.rejects(service.resolveFeishuTopicLink('stale'), error => error.code === 'feishu-topic-link/unavailable'
+    && error.message === '专题链接已失效或超出绑定范围，请核对原话题和工作区。')
+  const delegated = ctx.extend({ invocation: { peer: { principal: { kind: 'fixture-delegate' } } } }).get('hubBotSettings')
+  await assert.rejects(delegated.resolveFeishuTopicLink('bound-topic'), error => error.code === 'remote-access/denied')
+  assert.deepEqual(calls, ['bound-topic', 'stale'])
+})
+
 test('read delegates to the injected settingsView', async () => {
   const view = { chief: { model: null } }
   const { service } = makeService({ settingsView: async () => view })

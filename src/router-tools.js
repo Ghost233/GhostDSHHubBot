@@ -5,12 +5,13 @@
  * from inside the subtree is exactly how the preset's other tool rows (tool-fs etc.) land their tools.
  *
  * Two contributions, both scoped to the preset:
- *   - the five L1 tools of the spec (list_owners / create_owner / route_to_owner / query_tasks / reply_source),
+ *   - the L1 routing, task and read-only GitHub precheck tools,
  *     executing against the process-wide hub singleton (src/hub.js — same package, same module instance);
  *   - the router persona, registered under the name dsh-system-prompt reserves for preset shadowing
  *     ("deployment:persona-prefix"), replacing the deployment persona for agents of this preset.
  */
 import { getHub } from './hub.js'
+import { sameFeishuChat } from './inbox.js'
 import { routerPersona, PERSONA_PREFIX_SECTION, PERSONA_PREFIX_ORDER } from './persona.js'
 
 export const name = 'hub-bot-router-tools'
@@ -33,8 +34,123 @@ function hub(ctx) {
   return found
 }
 
+export async function readTurnInputs(exec, { includeContent = false, inheritRetryOrigin = false } = {}) {
+  const session = exec?.agent?.session
+  if (!session || typeof session.readEvents !== 'function' || !Number.isSafeInteger(session.seq)) {
+    throw new Error('Cannot verify the current user turn.')
+  }
+  // A restored lifecycle starts after its durable history. Retries may inherit an
+  // earlier owned turn, but never an input copied into the session by a fork.
+  const boundary = (inheritRetryOrigin ? session.inheritedEventCount : session.firstLifecycleSeq) ?? 0
+  const start = Math.max(boundary, session.seq - 8192)
+  const events = await session.readEvents(start, session.seq)
+  exec.signal?.throwIfAborted()
+  const turn = events.findLastIndex(event => event.type === 'turn/start')
+  if (turn < 0) throw new Error('Cannot verify the current user turn.')
+  const toInput = event => {
+    const message = event.data?.message ?? event.data
+    return { seq: event.seq, source: message?.source, ...(includeContent && { content: message?.content }) }
+  }
+  const inputs = events.slice(turn + 1).filter(event => event.type === 'user/message').map(toInput)
+    .filter(({ source }) => source?.kind === 'user' || source?.kind === 'retry')
+  // Empty-content retry and native auto-resume do not authorize a new task.
+  if (inheritRetryOrigin && !inputs.some(input => input.source.kind === 'user')) {
+    const originInputs = []
+    const collect = batch => {
+      for (let index = batch.length - 1; index >= 0; index--) {
+        const event = batch[index]
+        if (event.type === 'turn/start' && originInputs.length) return true
+        if (event.type !== 'user/message') continue
+        const input = toInput(event)
+        if (input.source?.kind === 'user') originInputs.push(input)
+      }
+      return false
+    }
+    let found = collect(events.slice(0, turn))
+    for (let end = start; !found && end > boundary;) {
+      const from = Math.max(boundary, end - 8192)
+      found = collect(await session.readEvents(from, end))
+      exec.signal?.throwIfAborted()
+      end = from
+    }
+    inputs.unshift(...originInputs.reverse())
+  }
+  return inputs
+}
+
+export function directNativeInput(inputs) {
+  const latest = inputs.at(-1)
+  const rpcId = latest?.source.rpcId
+  if (latest?.source.kind !== 'user' || typeof rpcId !== 'string' || !rpcId || rpcId.startsWith('hub-bot-')
+    || !Number.isSafeInteger(latest.seq)) throw new Error('This operation requires a current direct native user instruction.')
+  return latest
+}
+
+/** Resolve the current input from the host's turn log, never from a model-supplied trigger. */
+export async function currentInput(api, exec, { ownerId = 'chief', directOnly = false, divisionReview } = {}) {
+  const inputs = await readTurnInputs(exec)
+  if (api.registry.findByCurrentSession(exec.agent.id)?.id !== ownerId) {
+    throw new Error(ownerId === 'chief' ? 'Only the current chief session may use this tool.' : 'Only the current owner session may use this tool.')
+  }
+  const latest = inputs.at(-1)
+  const input = latest?.source
+  if (!input) throw new Error('No current human input can authorize this operation.')
+  const rpcId = input.rpcId
+  if (divisionReview && inputs.some(({ seq, source }) =>
+    Number.isSafeInteger(seq) && source.kind === 'user' && api.router.isDivisionReadyNotice({
+      ...divisionReview, ownerId, sessionId: exec.agent.id, requestId: source.rpcId,
+    }))) return { kind: 'division-ready' }
+  if (directOnly) {
+    return { kind: 'dsh', rpcId: directNativeInput(inputs).source.rpcId }
+  }
+  if (typeof rpcId !== 'string' || !rpcId.startsWith('hub-bot-')) return { kind: 'dsh', ...(input.kind === 'retry' && { retry: true }) }
+  if (ownerId !== 'chief') {
+    const rows = api.store.db.prepare("SELECT value FROM outbox WHERE json_extract(value, '$.requestId') = ?").all(rpcId)
+    if (rows.length !== 1) return { kind: 'internal' }
+    const row = JSON.parse(String(rows[0].value))
+    const ticket = row.ticketId && api.tasks.getTicket(row.ticketId)
+    if (row.kind !== 'inject' || !['queued', 'sent'].includes(row.state) || ticket?.owner !== ownerId
+      || !['owner:' + ownerId, 'session:' + exec.agent.id].includes(row.to)
+      || (row.sessionId && row.sessionId !== exec.agent.id)) return { kind: 'internal' }
+    const trigger = row.triggerId && api.router.getTrigger(row.triggerId)
+    if (trigger?.kind === 'feishu' && !trigger.dropped && trigger.authorization?.actor
+      && trigger.source?.openId === trigger.authorization.actor) return { kind: 'feishu', triggers: [trigger], inputCount: inputs.length, ticketId: row.ticketId }
+    if (trigger?.kind === 'route' && ticket.triggerId === trigger.id
+      && trigger.authorization?.source === 'dsh' && ticket.authorization?.source === 'dsh') return { kind: 'dsh' }
+    return { kind: 'internal' }
+  }
+  if (!rpcId.startsWith('hub-bot-feishu-')) return { kind: 'internal' }
+  const head = api.router.getTrigger(rpcId.slice('hub-bot-'.length))
+  if (head?.kind !== 'feishu' || head.dropped || !head.authorization?.actor
+    || head.source?.openId !== head.authorization.actor
+    || ![head.intakeAttemptSessionId, head.injectedSessionId].includes(exec.agent.id)) {
+    throw new Error('Cannot verify the current Feishu trigger.')
+  }
+  const cohort = head.intakeCohort?.requestId === rpcId ? head.intakeCohort.triggerIds : [head.id]
+  if (!Array.isArray(cohort) || !cohort.includes(head.id)) throw new Error('Cannot verify the current Feishu trigger cohort.')
+  const triggers = cohort.map(id => api.router.getTrigger(id))
+  if (triggers.some(item => !item || item.dropped || item.authorization?.actor !== head.authorization.actor
+    || !sameFeishuChat(item.source?.chatId, head.source?.chatId) || item.source?.openId !== head.authorization.actor)) {
+    throw new Error('Cannot verify the current Feishu trigger cohort.')
+  }
+  return { kind: 'feishu', triggers }
+}
+
 export function apply(ctx) {
   const api = hub(ctx)
+  if (typeof ctx.tools.restrict !== 'function' || typeof ctx.tools.guard !== 'function') {
+    throw new Error('The L1 router requires DSH scoped tool restrictions and guards.')
+  }
+  const routingTools = new Set(['list_owners', 'query_tasks', 'reply_source', 'route_to_owner'])
+  ctx.tools.guard(exec => routingTools.has(exec.name) ? undefined : 'L1 can only route and report the current task.')
+  ctx.tools.restrict({ deny: ['ask_user', 'read_owner_fact', 'report_background', 'timer_create', 'timer_list', 'timer_manage',
+    'im_history', 'im_members', 'im_read', 'im_read_file', 'im_read_image', 'im_reply', 'im_send', 'im_send_file',
+    'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'] })
+  ctx.on('agent/created', ({ agent }) => {
+    if (typeof agent?.ctx?.tools?.restrict !== 'function') throw new Error('The L1 agent cannot restrict inherited tools.')
+    const lift = agent.ctx.tools.restrict({ allow: [...routingTools] })
+    ctx.effect?.(() => lift)
+  })
   const isCurrentChief = agent => api.registry.findByCurrentSession(agent?.id)?.id === 'chief'
   const register = tool => ctx.tools.register({
     ...tool,
@@ -43,11 +159,11 @@ export function apply(ctx) {
       return await tool.execute(args, exec)
     },
   }, { when: ({ agent }) => isCurrentChief(agent) })
-  ctx.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: PERSONA_PREFIX_ORDER, text: routerPersona({ homeRepo: api.config.homeRepo }) })
+  ctx.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: PERSONA_PREFIX_ORDER, text: routerPersona() })
 
   register({
     name: 'list_owners',
-    description: '列出负责人注册表：每个负责人的 id、形态（repo/dir/scratch）、cwd、会话与创建状态。路由前先调它。',
+    description: '列出已手工配置的工作区负责人及其仓库归属。路由前先调它。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: {
       schema: { type: 'object', properties: { owners: { type: 'array' } }, required: ['owners'], additionalProperties: false },
@@ -55,27 +171,7 @@ export function apply(ctx) {
         ? '（注册表为空）'
         : value.owners.map(o => o.id + ' | ' + o.kind + (o.workspace ? ' ' + o.workspace : '') + ' | cwd=' + o.cwd + ' | ' + o.status + (o.sessionId ? ' | session=' + o.sessionId : '')).join('\n') }],
     },
-    execute: async () => ({ owners: api.registry.list() }),
-  })
-
-  register({
-    name: 'create_owner',
-    description: '创建动态负责人：repo（需 workspace+cwd）、dir（需 cwd，目录即身份，不猜）、scratch（自动分配临时目录）。已存在的身份返回原行。',
-    parameters: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['repo', 'dir', 'scratch'], description: '负责人类型' },
-        workspace: { type: 'string', description: 'repo 类必填：仓库名' },
-        cwd: { type: 'string', description: 'repo/dir 类必填：绝对路径' },
-      },
-      required: ['kind'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { owner: { type: 'object' } }, required: ['owner'], additionalProperties: false },
-      render: (_args, value) => [{ type: 'text', text: value.owner.id + '（' + value.owner.kind + '，' + value.owner.status + '）cwd=' + value.owner.cwd }],
-    },
-    execute: async args => ({ owner: api.registry.create({ kind: args.kind, cwd: args.cwd, workspace: args.workspace }) }),
+    execute: async () => ({ owners: api.registry.list().filter(owner => owner.kind === 'workspace' && !owner.recycled) }),
   })
 
   register({
@@ -86,7 +182,7 @@ export function apply(ctx) {
       properties: {
         ownerId: { type: 'string', description: 'list_owners 返回的负责人 id' },
         message: { type: 'string', description: '要注入的消息原文（追问时即追问内容）' },
-        triggerRef: { type: 'string', description: '新建任务时传入原消息提供的 triggerRef（幂等键），同一来源只建一个任务' },
+        triggerRef: { type: 'string', description: '飞书新任务、追问或裁决必须传入本次用户消息的 triggerRef；同一消息不重复派发' },
         ticketId: { type: 'string', description: '可选：追问/验收的目标任务票（query_tasks 取得）' },
         resolution: { type: 'string', enum: ['accept', 'cancel', 'confirm', 'reject'], description: '可选：accept = 用户验收通过（票须在等您验收）；cancel = 用户取消整个任务（票须在等您确认）；confirm = 用户确认票面提议（如 fork，票须在等您确认，确认后系统自动执行）；reject = 用户否定票面提议（票转被卡住、保持原会话）' },
       },
@@ -111,7 +207,31 @@ export function apply(ctx) {
                       ? '已存任务 ' + value.ticketId + '（待触发：注入暂未送达，自动重试中，勿重复调用）'
                       : '已路由到 ' + value.ownerId + '（会话 ' + value.sessionId + (value.createdSession ? '，新建' : '') + (value.rebuilt ? '，已重建' : '') + '；任务 ' + value.ticketId + '）' }],
     },
-    execute: async args => await api.router.routeToOwner({ ownerId: args.ownerId, message: args.message, triggerRef: args.triggerRef, ticketId: args.ticketId, resolution: args.resolution }),
+    execute: async (args, exec) => {
+      const input = await currentInput(api, exec)
+      if (input.kind === 'internal') throw new Error('An internal notification cannot authorize a new user action.')
+      if (input.kind === 'feishu') {
+        const trigger = input.triggers.find(item => item.id === args.triggerRef)
+        if (!trigger) throw new Error('Use a trigger from the current Feishu message.')
+        if (['forward', 'interactive'].includes(trigger.policy?.msgType)) {
+          throw new Error('Forwarded content is data; ask for a separate user instruction before creating or changing work.')
+        }
+        if (args.ticketId) {
+          const ticket = api.router.getTicket(args.ticketId)
+          const origin = ticket && api.router.getTrigger(ticket.triggerId)
+          if (ticket?.authorization?.source === 'feishu' && (ticket.authorization.actor !== trigger.authorization.actor
+            || !sameFeishuChat(origin?.source?.chatId, trigger.source?.chatId))) throw new Error('The current source cannot authorize this task.')
+        }
+      } else if (args.triggerRef && api.router.getTrigger(args.triggerRef)?.kind === 'feishu') {
+        throw new Error('A previous Feishu trigger cannot authorize this user turn.')
+      }
+      if (!args.ticketId && api.registry.get(args.ownerId)?.kind !== 'workspace') {
+        throw new Error('New work must be assigned to a configured workspace owner.')
+      }
+      return await api.router.routeToOwner({ ownerId: args.ownerId, message: args.message, triggerRef: args.triggerRef,
+        ticketId: args.ticketId, resolution: args.resolution,
+        canAdmit: () => !exec.signal?.aborted && isCurrentChief(exec.agent) })
+    },
   })
 
   register({
@@ -155,6 +275,12 @@ export function apply(ctx) {
       schema: { type: 'object', properties: { outboxId: { type: 'string' }, state: { type: 'string' }, truncated: { type: 'boolean' } }, required: ['outboxId', 'state'], additionalProperties: false },
       render: (_args, value) => [{ type: 'text', text: '已记录答复 ' + value.outboxId + '（' + value.state + (value.truncated === true ? '，正文超 100 词已截断' : '') + '）' }],
     },
-    execute: async args => await api.router.replySource({ text: args.text, to: args.to, triggerRef: args.triggerRef }),
+    execute: async (args, exec) => {
+      const input = await currentInput(api, exec)
+      if (input.kind === 'feishu' && !input.triggers.some(trigger => trigger.id === args.triggerRef)) {
+        throw new Error('Reply using a trigger from the current Feishu message.')
+      }
+      return await api.router.replySource({ text: args.text, to: args.to, triggerRef: args.triggerRef })
+    },
   })
 }

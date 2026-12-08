@@ -206,5 +206,5 @@ dialog[data-handoff-editor]::backdrop { background: rgba(0, 0, 0, 0.45); }
   .overview-card { padding-inline: 12px; }
   .workspace-toolbar .page-title { flex-basis: 100%; }
   #workspace-select { flex: 1 1 10em; min-width: 0; }
-  .data-table { table-layout: fixed; overflow-wrap: anywhere; }
+  .data-table, .repo-table { table-layout: fixed; overflow-wrap: anywhere; }
 }

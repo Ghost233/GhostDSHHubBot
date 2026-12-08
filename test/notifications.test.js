@@ -136,6 +136,23 @@ test('aliases and owner changes share a fixed window while every source remains 
   assert.equal(f.run('tsk-other').notification.id, digest.id)
 })
 
+test('a legacy chat and its official IM key share one notification window across restart', async t => {
+  const f = fixture(t)
+  const first = f.result('tsk-legacy', { to: 'feishu:chat:oc_a' })
+  await f.deliver()
+  f.at(1_000)
+  const later = f.result('tsk-official', { to: 'feishu:chat:lark:fixture|oc_a' })
+  assert.equal(later.state, 'held')
+  assert.equal(f.result('tsk-other', { to: 'feishu:chat:lark:fixture|oc_b' }).state, 'recorded')
+  f.reopen()
+  f.at(59_999)
+  assert.deepEqual(f.notifications.flush(), [])
+  f.at(60_000)
+  const [digest] = f.notifications.flush()
+  assert.deepEqual(f.notifications.details(digest.id).tickets.map(item => item.ticketId), ['tsk-official'])
+  assert.equal(f.run('tsk-legacy').notification.id, first.id)
+})
+
 test('a long immediate GitHub result has a bounded lookup and leaves the ordinary deadline intact', async t => {
   const f = fixture(t)
   const to = 'github:fixture/project:7'

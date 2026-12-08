@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { REPLY_WORD_LIMIT, wordCount } from './discipline.js'
 import { insertOutbox, updateOutboxRow } from './outbox.js'
+import { sameFeishuChat } from './inbox.js'
 
 export const DEFAULT_NOTIFICATION_WINDOW_MS = 60_000
 
@@ -19,6 +20,13 @@ function canonicalDestination(address) {
     if (Number.isSafeInteger(issue) && issue > 0) return 'github:' + github[1].toLowerCase() + ':' + issue
   }
   throw new TypeError('A Feishu chat or GitHub item destination is required.')
+}
+
+function sameDestination(a, b) {
+  if (a === b) return true
+  const prefix = 'feishu:chat:'
+  return typeof a === 'string' && typeof b === 'string' && a.startsWith(prefix) && b.startsWith(prefix)
+    && sameFeishuChat(a.slice(prefix.length), b.slice(prefix.length))
 }
 
 function createSource({ ticketId, triggerId, to: address, body }) {
@@ -81,7 +89,7 @@ export class NotificationThrottle {
     const { to } = source
     return this.#write(() => {
       const now = this.#now()
-      const blocked = this.#reservedDestinations(now, to).has(to)
+      const blocked = this.#reservedDestinations(now, to).size > 0
       const waiting = blocked ? [] : this.#held(to)
       // Publish already-due work before admitting a result for the next window.
       if (waiting.length) this.#publishWaiting(to, waiting, now)
@@ -117,9 +125,10 @@ export class NotificationThrottle {
       const blocked = this.#reservedDestinations(now)
       const byDestination = new Map()
       for (const row of waiting) {
-        if (blocked.has(row.to)) continue
-        if (!byDestination.has(row.to)) byDestination.set(row.to, [])
-        byDestination.get(row.to).push(row)
+        if ([...blocked].some(to => sameDestination(to, row.to))) continue
+        const destination = [...byDestination.keys()].find(to => sameDestination(to, row.to)) ?? row.to
+        if (!byDestination.has(destination)) byDestination.set(destination, [])
+        byDestination.get(destination).push(row)
       }
       return [...byDestination].map(([to, rows]) => this.#publishWaiting(to, rows, now))
     })
@@ -129,8 +138,8 @@ export class NotificationThrottle {
     return this.#store.db.prepare(`SELECT value FROM outbox
       WHERE json_extract(value, '$.state') = 'held'
         AND (json_extract(value, '$.kind') = 'notification-source' OR json_extract(value, '$.notificationRetry') = 1)
-        AND (? IS NULL OR json_extract(value, '$.to') = ?)
-      ORDER BY coalesce(json_extract(value, '$.notificationRetryAt'), at), rowid`).all(to, to).map(row => JSON.parse(row.value))
+      ORDER BY coalesce(json_extract(value, '$.notificationRetryAt'), at), rowid`).all().map(row => JSON.parse(row.value))
+      .filter(row => to === null || sameDestination(row.to, to))
   }
 
   #reservedDestinations(now, to = null) {
@@ -138,12 +147,11 @@ export class NotificationThrottle {
     // starts the cooldown. The window length belongs to the publication and survives config changes.
     const rows = this.#store.db.prepare(`SELECT DISTINCT json_extract(value, '$.to') AS destination FROM outbox
       WHERE json_type(value, '$.notificationWindowMs') = 'integer'
-        AND (? IS NULL OR json_extract(value, '$.to') = ?)
         AND (json_extract(value, '$.state') = 'recorded'
           OR (json_extract(value, '$.state') = 'sent'
             AND round(unixepoch(json_extract(value, '$.sentAt'), 'subsec') * 1000)
-              + json_extract(value, '$.notificationWindowMs') > ?))`).all(to, to, now)
-    return new Set(rows.map(row => row.destination))
+              + json_extract(value, '$.notificationWindowMs') > ?))`).all(now)
+    return new Set(rows.map(row => row.destination).filter(destination => to === null || sameDestination(destination, to)))
   }
 
   #window() {

@@ -11,6 +11,20 @@ test('accepts an absolute stateDir and homeRepo', () => {
   assert.deepEqual(resolveConfig(valid()), { stateDir: '/tmp/hub-bot-state', homeRepo: '/Volumes/home', reporting: { auto: false, intervalMs: 60000 }, feishu: { enabled: false }, github: { enabled: false, intervalMs: 300000, loginAllowlist: [] }, concurrency: { slotsPerOwner: 3 }, security: { dangerousPatterns: [...DEFAULT_DANGEROUS_PATTERNS] }, chief: { model: null }, workspaces: { enabled: true, chiefPath: null, chiefTitle: 'Hub Bot 中枢', chiefWorkspaceId: null } })
 })
 
+test('official IM source selection requires a non-empty source id', () => {
+  assert.equal(resolveConfig({ ...valid(), feishu: { imSourceId: ' im-connector:fixture ' } }).feishu.imSourceId, 'im-connector:fixture')
+  for (const imSourceId of ['', '  ', 1, null]) {
+    assert.throws(() => resolveConfig({ ...valid(), feishu: { imSourceId } }), /imSourceId/)
+  }
+})
+
+test('GitHub event intake is separate and requires an explicit boolean', () => {
+  assert.notEqual(resolveConfig(valid()).github.intakeEnabled, true)
+  assert.equal(resolveConfig({ ...valid(), github: { enabled: true, intakeEnabled: true } }).github.intakeEnabled, true)
+  assert.equal(resolveConfig({ ...valid(), github: { enabled: true, intakeEnabled: false } }).github.intakeEnabled, false)
+  assert.throws(() => resolveConfig({ ...valid(), github: { enabled: true, intakeEnabled: 'yes' } }), /intakeEnabled must be a boolean/)
+})
+
 test('reporting defaults to OFF (无自动汇报) and parses explicit overrides', () => {
   assert.deepEqual(resolveConfig(valid()).reporting, { auto: false, intervalMs: 60000 })
   assert.deepEqual(resolveConfig({ ...valid(), reporting: { auto: true } }).reporting, { auto: true, intervalMs: 60000 })
