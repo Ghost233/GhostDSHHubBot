@@ -1,5 +1,7 @@
 # task-2 验收证据：中枢 Bot 02 — 总负责人与路由链路（issue #64）
 
+> 历史验收记录：文中的会话注册行为已废止，不能作为当前操作指引。L2 只由业主在管理界面手动配置。
+
 时间：2026-11-15 05:35–06:05 +08:00。实例：DSH_HOME=/tmp/dsh-hub-bot-dev，http://127.0.0.1:3199，token=bede31152c2d4b35a4598d3b91f144e7（dev 一次性）。
 插件代码：hub-bot-plugin/（link: 装入 profile hub-bot-dev）。dev 实例后台任务：bash-32d4b8ee12c241ee（验收时仍在跑）。
 

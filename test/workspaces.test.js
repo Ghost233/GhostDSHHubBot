@@ -131,6 +131,18 @@ test('ownerWorkspace: repo workspace at owner cwd, titled with workspace name', 
   assert.ok(result.workspaceId)
 })
 
+test('workspace owner uses the explicitly selected DSH workspace and refuses a missing or changed binding', async () => {
+  const ctrl = fakeController()
+  const rows = [{ id: 'ws-selected', path: '/workspace/a', title: 'Selected' }]
+  const p = new WorkspacePlacer({ workspaceController: ctrl, homeRepo: '/repo', logger: silent, registryList: () => rows })
+  const owner = { kind: 'workspace', workspaceId: 'ws-selected', cwd: '/workspace/a' }
+  assert.deepEqual(await p.ownerWorkspace(owner), { workspaceId: 'ws-selected', path: '/workspace/a', title: 'Selected' })
+  assert.deepEqual(ctrl.calls, [], 'selecting an existing workspace must not create or rename one')
+  rows[0].path = '/workspace/changed'
+  assert.equal(await p.ownerWorkspace(owner), null)
+  assert.deepEqual(ctrl.calls, [])
+})
+
 test('ownerWorkspace: workspace name matching the basename skips rename (idempotent)', async () => {
   const ctrl = fakeController()
   const p = new WorkspacePlacer({ workspaceController: ctrl, homeRepo: '/repo', logger: silent, mkdir: () => {} })

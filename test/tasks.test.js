@@ -50,14 +50,15 @@ test('report accepts the four segments 结果/变更/验证/风险 only as a com
   } finally { cleanup() }
 })
 
-test('stage vocabulary: eight waiting stages + done, each with a verbatim user-facing reading', () => {
-  assert.deepEqual([...STAGES].sort(), ['blocked', 'done', 'failed', 'idle', 'person/answer', 'person/confirm', 'person/review', 'queued', 'working'])
+test('stage vocabulary: waiting stages and done each have a verbatim user-facing reading', () => {
+  assert.deepEqual([...STAGES].sort(), ['blocked', 'done', 'external/ci', 'failed', 'idle', 'person/answer', 'person/confirm', 'person/review', 'queued', 'working'])
   assert.equal(STAGE_TEXT['idle'], '待触发')
   assert.equal(STAGE_TEXT['queued'], '排队中')
   assert.equal(STAGE_TEXT['working'], '进行中')
   assert.equal(STAGE_TEXT['person/answer'], '等您回复')
   assert.equal(STAGE_TEXT['person/confirm'], '等您确认')
   assert.equal(STAGE_TEXT['person/review'], '等您验收')
+  assert.equal(STAGE_TEXT['external/ci'], '等待 CI')
   assert.equal(STAGE_TEXT['blocked'], '被卡住')
   assert.equal(STAGE_TEXT['failed'], '失败')
   assert.equal(STAGE_TEXT['done'], '完成')
@@ -298,6 +299,27 @@ test('cancel accepts an actor/reason/kind for the 24h auto-cancel audit (#69)', 
     const plain = board.cancel(t2.id)
     assert.equal(plain.confirmOutcome.kind, 'cancelled')
     assert.equal(plain.confirmOutcome.by, 'user')
+  } finally { cleanup() }
+})
+
+test('a closed deferred request cannot reopen or replace the current ticket face', () => {
+  const { board, seed, cleanup } = fixture()
+  try {
+    const ticket = seed()
+    assert.throws(() => board.noteDeferred(ticket.id, { status: 'accepted' }), { code: 'no-deferred' })
+    const original = { requestId: 'dfr-original', type: 'confirm', target: { sessionId: 'session-original' } }
+    board.attachDeferred(ticket.id, original)
+    const closed = board.closeDeferred(ticket.id, { status: 'expired', outcome: { kind: 'timeout' } }).deferred
+    assert.deepEqual(board.attachDeferred(ticket.id, original), closed)
+    assert.throws(() => board.attachDeferred(ticket.id, { ...original, target: { sessionId: 'session-new' } }), { code: 'deferred-immutable' })
+    const next = board.attachDeferred(ticket.id, { ...original, requestId: 'dfr-next' })
+    assert.deepEqual(board.attachDeferred(ticket.id, original), closed)
+    assert.deepEqual(board.getDeferred(ticket.id), next)
+    assert.deepEqual(board.getTicket(ticket.id).deferredHistory, [closed])
+    board.noteDeferred(ticket.id, { status: 'accepted', outcome: { decision: 'approve' } })
+    assert.throws(() => board.noteDeferred(ticket.id, { status: 'pending' }), { code: 'deferred-status-invalid' })
+    assert.throws(() => board.closeDeferred(ticket.id, { status: 'expired' }), { code: 'deferred-status-invalid' })
+    assert.equal(board.getDeferred(ticket.id).status, 'accepted')
   } finally { cleanup() }
 })
 

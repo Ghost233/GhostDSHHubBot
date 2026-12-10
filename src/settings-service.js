@@ -7,7 +7,7 @@
  * 纯 JS 没有装饰器语法：Remote 方法用 markRemote 手动标记——等价于官方 TS 包的 @Remote()，
  * 走同一个 addMarkerInitializer → prototype 标记通路，Gateway 的 source-mode 发现照常工作。
  */
-import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
+import { Remote, RemoteError, TypertRemoteService, principalOf } from '@deepseek-ai/dsh-typert-protocol'
 
 /**
  * Manually applies the @Remote marker to one prototype method (decorator-desugared form for plain JS).
@@ -80,6 +80,8 @@ export class HubBotSettingsService extends TypertRemoteService {
       role: row.role ?? null,
       kind: row.kind ?? null,
       workspace: row.workspace ?? null,
+      ...(row.kind === 'workspace' && { workspaceId: row.workspaceId ?? null,
+        repositories: Array.isArray(row.repositories) ? row.repositories : [] }),
       cwd: row.cwd ?? null,
       sessionId: row.sessionId ?? null,
       sessionTitle: (row.sessionId && sessionTitles[row.sessionId]) || null,
@@ -89,13 +91,27 @@ export class HubBotSettingsService extends TypertRemoteService {
     }))
   }
 
-  /** Model catalog passthrough for the chief-model picker (read-only). Plain-JSON'd: the catalog carries
-   *  DSH internal shapes (class instances etc.) that the typert wire encoder can choke on after a hot reload —
-   *  surfacing as an opaque gateway/internal on the client while the same object serves fine over HTTP (#53). */
   /** DSH 工作区枚举（关联式归位的选择器数据）: 只读投影，列不出时给空数组（选择器降级为「自动」）。 */
   async listWorkspaces() {
     const rows = await this.deps.listWorkspaces()
     return (rows ?? []).map(w => ({ workspaceId: w.workspaceId ?? null, title: w.title ?? null, path: w.path ?? null }))
+  }
+
+  async workspaceCatalog() {
+    return await this.deps.workspaceCatalog()
+  }
+
+  async configureWorkspace(request) {
+    if (principalOf(this.ctx.invocation)) {
+      throw new RemoteError('remote-access/denied', '只有 DSH 所有者可以配置工作区及仓库绑定。', {})
+    }
+    try { return await this.deps.configureWorkspace(request ?? {}) }
+    catch (error) {
+      if (error?.status === 400 || error?.statusCode === 400 || error?.name === 'RegistryError') {
+        throw new RemoteError('workspace/invalid', error.message, {})
+      }
+      throw error
+    }
   }
 
   /** 死信重投: {id} 单条 / {all:true} 全部；返回 {retried}。无匹配死信 → 404 语义。 */
@@ -118,16 +134,7 @@ export class HubBotSettingsService extends TypertRemoteService {
     }
   }
 
-  /** 面板「自检」 (round 53): 模拟飞书消息走完整链路的直通方法。 */
-  async selfTest() {
-    try {
-      return await this.deps.selfTest()
-    } catch (error) {
-      if ((error?.status ?? error?.statusCode) === 400) throw new RemoteError('self-test/unavailable', error.message ?? 'self-test unavailable', {})
-      throw error
-    }
-  }
-
+  /** Share the host's grouped model catalog with both settings pickers as plain JSON. */
   async modelCatalog() {
     const value = await this.deps.modelCatalog()
     return value === undefined ? null : JSON.parse(JSON.stringify(value))
@@ -147,13 +154,99 @@ export class HubBotSettingsService extends TypertRemoteService {
     return detail
   }
 
-  /** Start the feishu scan-to-bind device flow (idempotent: a pending registration is not restarted). */
-  async startFeishuRegister() {
+  async ticketDetail(ticketId) {
+    if (typeof ticketId !== 'string' || !ticketId.trim()) throw new RemoteError('ticket/invalid', 'A ticket ID is required.', {})
+    const detail = await this.deps.ticketDetail(ticketId)
+    if (!detail) throw new RemoteError('ticket/not-found', 'Unknown ticket.', {})
+    return detail
+  }
+
+  async notificationDetail(request) {
+    const id = request?.id
+    if (typeof id !== 'string' || !id.trim()) throw new RemoteError('notification/invalid', 'A notification ID is required.', {})
+    const detail = await this.deps.notificationDetail(id)
+    if (!detail) throw new RemoteError('notification/not-found', 'Unknown notification.', {})
+    return detail
+  }
+
+  async ownerWorkspace(request) {
     try {
-      return await this.deps.startFeishuRegister()
+      return await this.deps.ownerWorkspace(request)
     } catch (error) {
-      if (error?.name === 'SettingsError' || error?.statusCode === 400) {
-        throw new RemoteError('feishu/unavailable', error.message ?? 'feishu register unavailable', {})
+      if (error?.status === 400) throw new RemoteError('owner-workspace/invalid', error.message, {})
+      if (error?.status === 404) throw new RemoteError('owner-workspace/not-found', error.message, {})
+      throw error
+    }
+  }
+
+  async configureTopicModel(request) {
+    if (principalOf(this.ctx.invocation)) {
+      throw new RemoteError('remote-access/denied', '只有 DSH 所有者可以指定专题模型。', {})
+    }
+    try {
+      return await this.deps.configureTopicModel(request)
+    } catch (error) {
+      if (error?.name === 'RouterError') throw new RemoteError('topic-model/' + error.code, error.message, {})
+      throw error
+    }
+  }
+
+  async resolveFeishuTopicLink(linkId) {
+    if (principalOf(this.ctx.invocation)) {
+      throw new RemoteError('remote-access/denied', '只有 DSH 所有者可以打开飞书话题链接。', {})
+    }
+    const session = await this.deps.resolveFeishuTopicLink(linkId)
+    if (!session) {
+      throw new RemoteError('feishu-topic-link/unavailable', '专题链接已失效或超出绑定范围，请核对原话题和工作区。', {})
+    }
+    return session
+  }
+
+  async ownerSwitchAction(request) {
+    try {
+      return await this.deps.ownerSwitchAction(request ?? {})
+    } catch (error) {
+      if (error?.status === 400 || ['OwnerSwitchError', 'HandoffSummaryError', 'RouterError'].includes(error?.name)) {
+        throw new RemoteError('owner-switch/' + (error.code ?? 'invalid'), error.message, {})
+      }
+      throw error
+    }
+  }
+
+  async handoffSummaryAction(request) {
+    try {
+      return await this.deps.handoffSummaryAction(request)
+    } catch (error) {
+      if (error?.status === 400 || error?.name === 'HandoffSummaryError') {
+        throw new RemoteError('handoff-summary/' + (error.code ?? 'invalid'), error.message, {})
+      }
+      throw error
+    }
+  }
+
+  async listRuns(request) {
+    try {
+      return await this.deps.listRuns(request ?? {})
+    } catch (error) {
+      if (error?.status === 400 || error?.statusCode === 400) throw new RemoteError('runs/invalid', error.message, {})
+      throw error
+    }
+  }
+
+  async runDetail(request) {
+    const id = request?.id
+    if (typeof id !== 'string' || !id.trim()) throw new RemoteError('runs/invalid', 'A run ID is required.', {})
+    const run = await this.deps.runDetail(id)
+    if (!run) throw new RemoteError('runs/not-found', 'This background run is no longer available.', {})
+    return run
+  }
+
+  async timerAction(request) {
+    try {
+      return await this.deps.timerAction(request ?? {})
+    } catch (error) {
+      if ([400, 404].includes(error?.status ?? error?.statusCode)) {
+        throw new RemoteError('timer/invalid', error.message, {})
       }
       throw error
     }
@@ -170,6 +263,17 @@ export class HubBotSettingsService extends TypertRemoteService {
       throw error
     }
   }
+
+  async githubResultAction(request) {
+    try {
+      return await this.deps.githubResultAction(request ?? {})
+    } catch (error) {
+      if ((error?.status ?? error?.statusCode) === 400 || error?.name === 'RouterError') {
+        throw new RemoteError('github-result/invalid', error.message, {})
+      }
+      throw error
+    }
+  }
 }
 
 markRemote(HubBotSettingsService, 'read', {})
@@ -177,10 +281,21 @@ markRemote(HubBotSettingsService, 'update', {})
 markRemote(HubBotSettingsService, 'listOwners', {})
 markRemote(HubBotSettingsService, 'modelCatalog', {})
 markRemote(HubBotSettingsService, 'listWorkspaces', {})
+markRemote(HubBotSettingsService, 'workspaceCatalog', {})
+markRemote(HubBotSettingsService, 'configureWorkspace', {})
 markRemote(HubBotSettingsService, 'retryOutbox', {})
 markRemote(HubBotSettingsService, 'discardOutbox', {})
-markRemote(HubBotSettingsService, 'selfTest', {})
 markRemote(HubBotSettingsService, 'overview', {})
 markRemote(HubBotSettingsService, 'messageDetail', {})
+markRemote(HubBotSettingsService, 'ticketDetail', {})
+markRemote(HubBotSettingsService, 'notificationDetail', {})
+markRemote(HubBotSettingsService, 'ownerSwitchAction', {})
+markRemote(HubBotSettingsService, 'ownerWorkspace', {})
+markRemote(HubBotSettingsService, 'configureTopicModel', {})
+markRemote(HubBotSettingsService, 'resolveFeishuTopicLink', {})
+markRemote(HubBotSettingsService, 'handoffSummaryAction', {})
+markRemote(HubBotSettingsService, 'listRuns', {})
+markRemote(HubBotSettingsService, 'runDetail', {})
+markRemote(HubBotSettingsService, 'timerAction', {})
 markRemote(HubBotSettingsService, 'resolveTicket', {})
-markRemote(HubBotSettingsService, 'startFeishuRegister', {})
+markRemote(HubBotSettingsService, 'githubResultAction', {})
