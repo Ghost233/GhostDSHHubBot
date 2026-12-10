@@ -28,7 +28,7 @@ test('OpenViking is off unless explicitly configured with a canonical principal 
   }
 })
 
-function setup(t, respond) {
+function setup(t, respond, sourceRoot) {
   const dir = mkdtempSync(join(tmpdir(), 'hub-openviking-'))
   let clock = Date.now()
   let store
@@ -36,7 +36,7 @@ function setup(t, respond) {
   const open = (memoryConfig = config) => {
     store?.close()
     store = new Store(dir)
-    const memory = new OpenVikingMemory({ store, config: memoryConfig, now: () => new Date(clock).toISOString(),
+    const memory = new OpenVikingMemory({ store, config: memoryConfig, now: () => new Date(clock).toISOString(), sourceRoot,
       apiKey: 'test-fixture', fetchImpl: async (url, options) => {
         assert.equal(url.origin, config.endpoint)
         assert.equal(options.headers['X-API-Key'], 'test-fixture')
@@ -49,7 +49,7 @@ function setup(t, respond) {
       return found && JSON.parse(found.value)
     })
     const tick = () => { clock += 1000; return runner.tick() }
-    return { memory, state, tick }
+    return { memory, state, tick, store }
   }
   return open
 }
@@ -57,6 +57,56 @@ function setup(t, respond) {
 const ok = result => Response.json({ status: 'ok', result })
 const missing = () => Response.json({ status: 'error', error: { code: 'NOT_FOUND' } }, { status: 404 })
 const hit = uri => ({ uri, level: 2, context_type: 'memory' })
+
+test('a verified experience carries a secret-free link to its original case and accepted round', t => {
+  const open = setup(t, () => assert.fail('recording does not make external requests'), () => 'http://127.0.0.1:3199/')
+  const candidate = open()
+  const source = { ...ticket, owner: 'owner-a' }
+  candidate.memory.record(source)
+  const row = JSON.parse(candidate.store.db.prepare('SELECT value FROM outbox').get().value)
+  const body = JSON.parse(row.body)
+  const link = new URL(body.source.url)
+  assert.equal(link.origin, 'http://127.0.0.1:3199')
+  assert.equal(link.searchParams.get('hubBotWorkspace'), source.owner)
+  assert.equal(link.searchParams.get('hubBotTicket'), source.id)
+  assert.equal(link.searchParams.get('hubBotRound'), '1')
+  assert.equal(link.searchParams.get('hubBotVersion'), source.resultVersion)
+  assert.equal(link.searchParams.has('token'), false)
+  assert.equal(body.source.sessionId, source.topicSessionId)
+})
+
+test('legacy experiences regain a link only when the original ticket and accepted round still match', async t => {
+  let operation, sourceRoot
+  const open = setup(t, (url, request) => {
+    if (url.pathname.endsWith('/mkdir')) return ok({ uri: request.uri })
+    if (url.pathname.endsWith('/batch-write')) { operation = request.operations[0]; return ok({ task_id: 'link-task' }) }
+    if (url.pathname.endsWith('/link-task')) return ok({ task_id: 'link-task', task_type: 'content_batch_write', status: 'completed' })
+    if (url.pathname.endsWith('/read')) return ok(operation.content)
+    if (url.pathname.endsWith('/find')) return ok({ memories: [hit(operation.uri)] })
+    assert.fail('unexpected request ' + url.pathname)
+  }, () => sourceRoot)
+  let candidate = open()
+  const original = { ...ticket, owner: 'owner-a' }
+  candidate.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(original.id, JSON.stringify(original))
+  candidate.memory.record(original)
+  await candidate.tick()
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'saved')
+  assert.equal(JSON.parse(operation.content).source.url, undefined, 'the historical body must not be rewritten')
+  const reopened = { ...original, round: 2, resultVersion: 'accepted-v2', roundHistory: [original] }
+  candidate.store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify(reopened), original.id)
+  sourceRoot = 'http://127.0.0.1:3199/'
+  candidate = open()
+  let matches = await candidate.memory.search(original, 'known cause')
+  const link = new URL(matches[0].source.url)
+  assert.equal(link.searchParams.get('hubBotTicket'), original.id)
+  assert.equal(link.searchParams.get('hubBotRound'), '1')
+  assert.equal(link.searchParams.get('hubBotVersion'), original.resultVersion)
+  assert.equal(JSON.parse(operation.content).source.url, undefined)
+  candidate.store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify({ ...reopened, workspaceId: 'other' }), original.id)
+  matches = await candidate.memory.search(original, 'known cause')
+  assert.equal(matches[0].source.url, undefined, 'a different workspace must not acquire the original link')
+})
 
 test('a lost conditional write is verified after restart, and search rejects unrecorded hits before reading them', async t => {
   let body, uri, scope
@@ -151,6 +201,32 @@ test('an accepted write with a lost reply stays unconfirmed across restarts whil
   assert.equal(writes, 1)
 })
 
+for (const format of ['JSON', 'empty']) {
+  test(`an explicitly rate limited write retries the same conditional operation after restart (${format} response)`, async t => {
+    const writes = []
+    const options = { status: 429, headers: { 'Retry-After': '1' } }
+    const open = setup(t, (url, request) => {
+      if (url.pathname.endsWith('/mkdir')) return ok({ uri: request.uri })
+      if (url.pathname.endsWith('/batch-write')) {
+        writes.push(request)
+        if (writes.length > 1) return ok({ task_id: 'retry-task' })
+        if (format === 'empty') return new Response(null, options)
+        return Response.json({ status: 'error', error: { code: 'RESOURCE_EXHAUSTED' } }, options)
+      }
+      if (url.pathname.endsWith('/read')) return missing()
+      assert.fail('unexpected request ' + url.pathname)
+    })
+    let candidate = open()
+    candidate.memory.record(ticket)
+    await candidate.tick()
+    assert.equal(candidate.state().status, 'queued')
+    candidate = open()
+    await candidate.tick()
+    assert.equal(candidate.state().status, 'indexing')
+    assert.deepEqual(writes, [writes[0], writes[0]])
+  })
+}
+
 test('a failed background index stays failed, and a reconfigured destination cannot receive the old intent', async t => {
   let writes = 0
   const open = setup(t, (url, request) => {
@@ -177,4 +253,112 @@ test('a failed background index stays failed, and a reconfigured destination can
   await candidate.tick()
   assert.equal(candidate.state().status, 'failed')
   assert.equal(writes, 1)
+})
+
+test('a refused connection before the write restores the original conditional intent across restart', async t => {
+  const attempts = []
+  let operation, saved = false
+  const open = setup(t, (url, request) => {
+    if (url.pathname.endsWith('/mkdir')) return ok({ uri: request.uri })
+    if (url.pathname.endsWith('/batch-write')) {
+      attempts.push(request)
+      if (attempts.length === 1) {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'),
+          { code: 'ECONNREFUSED', syscall: 'connect' }) })
+      }
+      operation = request.operations[0]
+      saved = true
+      return ok({ task_id: 'restored-task', root_uri: request.root_uri })
+    }
+    if (url.pathname.endsWith('/restored-task')) {
+      return ok({ task_id: 'restored-task', task_type: 'content_batch_write', status: 'completed' })
+    }
+    if (url.pathname.endsWith('/read')) return saved ? ok(operation.content) : missing()
+    if (url.pathname.endsWith('/find')) return ok({ memories: saved ? [hit(operation.uri)] : [] })
+    assert.fail('unexpected request ' + url.pathname)
+  })
+  let candidate = open()
+  candidate.memory.record(ticket)
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'queued')
+  candidate = open()
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'indexing')
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'saved')
+  assert.deepEqual(attempts, [attempts[0], attempts[0]])
+})
+
+test('a refused read or ambiguous connection error cannot prove the memory write was not accepted', async t => {
+  for (const cause of [
+    { code: 'ECONNREFUSED', syscall: 'read' },
+    { code: 'ECONNRESET', syscall: 'connect' },
+    { code: 'ECONNREFUSED' },
+  ]) {
+    let attempts = 0
+    const open = setup(t, (url, request) => {
+      if (url.pathname.endsWith('/mkdir')) return ok({ uri: request.uri })
+      if (url.pathname.endsWith('/batch-write')) {
+        attempts++
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('ambiguous connection'), cause) })
+      }
+      if (url.pathname.endsWith('/read')) return missing()
+      assert.fail('unexpected request ' + url.pathname)
+    })
+    let candidate = open()
+    candidate.memory.record(ticket)
+    await candidate.tick()
+    assert.equal(candidate.state().status, 'unconfirmed')
+    candidate = open()
+    await candidate.tick()
+    assert.equal(candidate.state().status, 'unconfirmed')
+    assert.equal(attempts, 1)
+  }
+})
+
+test('a response-body error cannot turn an accepted write into a retry', async t => {
+  let attempts = 0
+  const open = setup(t, (url, request) => {
+    if (url.pathname.endsWith('/mkdir')) return ok({ uri: request.uri })
+    if (url.pathname.endsWith('/batch-write')) {
+      attempts++
+      return { ok: true, async json() {
+        throw new TypeError('response interrupted', { cause: Object.assign(new Error('connect ECONNREFUSED'),
+          { code: 'ECONNREFUSED', syscall: 'connect' }) })
+      } }
+    }
+    if (url.pathname.endsWith('/read')) return missing()
+    assert.fail('unexpected request ' + url.pathname)
+  })
+  let candidate = open()
+  candidate.memory.record(ticket)
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'unconfirmed')
+  candidate = open()
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'unconfirmed')
+  assert.equal(attempts, 1)
+})
+
+test('refused attempts to every connection address can retry the fixed memory operation', async t => {
+  let attempts = 0
+  const open = setup(t, (url, request) => {
+    if (url.pathname.endsWith('/mkdir')) return ok({ uri: request.uri })
+    if (url.pathname.endsWith('/batch-write')) {
+      attempts++
+      if (attempts > 1) return ok({ task_id: 'aggregate-retry' })
+      const failure = () => Object.assign(new Error('connect ECONNREFUSED'),
+        { code: 'ECONNREFUSED', syscall: 'connect' })
+      throw new TypeError('fetch failed', { cause: new AggregateError([failure(), failure()]) })
+    }
+    assert.fail('unexpected request ' + url.pathname)
+  })
+  let candidate = open()
+  candidate.memory.record(ticket)
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'queued')
+  candidate = open()
+  await candidate.tick()
+  assert.equal(candidate.state().status, 'indexing')
+  assert.equal(attempts, 2)
 })

@@ -102,6 +102,9 @@ export class HubBotSettingsService extends TypertRemoteService {
   }
 
   async configureWorkspace(request) {
+    if (principalOf(this.ctx.invocation)) {
+      throw new RemoteError('remote-access/denied', '只有 DSH 所有者可以配置工作区及仓库绑定。', {})
+    }
     try { return await this.deps.configureWorkspace(request ?? {}) }
     catch (error) {
       if (error?.status === 400 || error?.statusCode === 400 || error?.name === 'RegistryError') {
@@ -127,16 +130,6 @@ export class HubBotSettingsService extends TypertRemoteService {
       return await this.deps.discardOutbox(request ?? {})
     } catch (error) {
       if (error?.statusCode === 404 || error?.statusCode === 400) throw new RemoteError('outbox/invalid', error?.message ?? 'invalid discard request', {})
-      throw error
-    }
-  }
-
-  /** 面板「自检」 (round 53): 模拟飞书消息走完整链路的直通方法。 */
-  async selfTest() {
-    try {
-      return await this.deps.selfTest()
-    } catch (error) {
-      if ((error?.status ?? error?.statusCode) === 400) throw new RemoteError('self-test/unavailable', error.message ?? 'self-test unavailable', {})
       throw error
     }
   }
@@ -259,18 +252,6 @@ export class HubBotSettingsService extends TypertRemoteService {
     }
   }
 
-  /** Start the feishu scan-to-bind device flow (idempotent: a pending registration is not restarted). */
-  async startFeishuRegister() {
-    try {
-      return await this.deps.startFeishuRegister()
-    } catch (error) {
-      if (error?.name === 'SettingsError' || error?.statusCode === 400) {
-        throw new RemoteError('feishu/unavailable', error.message ?? 'feishu register unavailable', {})
-      }
-      throw error
-    }
-  }
-
   /** One-click confirm/reject on a person/confirm ticket — same state-machine path as route_to_owner. */
   async resolveTicket(request) {
     try {
@@ -304,7 +285,6 @@ markRemote(HubBotSettingsService, 'workspaceCatalog', {})
 markRemote(HubBotSettingsService, 'configureWorkspace', {})
 markRemote(HubBotSettingsService, 'retryOutbox', {})
 markRemote(HubBotSettingsService, 'discardOutbox', {})
-markRemote(HubBotSettingsService, 'selfTest', {})
 markRemote(HubBotSettingsService, 'overview', {})
 markRemote(HubBotSettingsService, 'messageDetail', {})
 markRemote(HubBotSettingsService, 'ticketDetail', {})
@@ -319,4 +299,3 @@ markRemote(HubBotSettingsService, 'runDetail', {})
 markRemote(HubBotSettingsService, 'timerAction', {})
 markRemote(HubBotSettingsService, 'resolveTicket', {})
 markRemote(HubBotSettingsService, 'githubResultAction', {})
-markRemote(HubBotSettingsService, 'startFeishuRegister', {})

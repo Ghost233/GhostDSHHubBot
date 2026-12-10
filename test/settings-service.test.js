@@ -19,7 +19,6 @@ const makeService = (overrides = {}) => {
     overview: async () => ({ tickets: [], owners: [], health: {} }),
     resolveTicket: async req => ({ resolved: req }),
     listWorkspaces: async () => [],
-    startFeishuRegister: async () => ({ started: true }),
     retryOutbox: async req => ({ retried: req.all === true ? 3 : 1 }),
     ...overrides,
   }
@@ -59,6 +58,17 @@ test('topic link resolution is exposed to the DSH owner and gives a safe diagnos
   const delegated = ctx.extend({ invocation: { peer: { principal: { kind: 'fixture-delegate' } } } }).get('hubBotSettings')
   await assert.rejects(delegated.resolveFeishuTopicLink('bound-topic'), error => error.code === 'remote-access/denied')
   assert.deepEqual(calls, ['bound-topic', 'stale'])
+})
+
+test('only the DSH owner can confirm a workspace and its GitHub repository identity', async () => {
+  const calls = []
+  const { ctx, service } = makeService({ configureWorkspace: async request => { calls.push(request); return request } })
+  const request = { workspaceId: 'workspace-a', repositories: ['Alpha'],
+    githubRepositories: [{ name: 'Alpha', repo: 'fixture/Alpha' }] }
+  const delegated = ctx.extend({ invocation: { peer: { principal: { kind: 'fixture-delegate' } } } }).get('hubBotSettings')
+  await assert.rejects(delegated.configureWorkspace(request), error => error.code === 'remote-access/denied')
+  assert.deepEqual(calls, [])
+  assert.deepEqual(await service.configureWorkspace(request), request)
 })
 
 test('read delegates to the injected settingsView', async () => {
@@ -103,21 +113,6 @@ test('unexpected errors propagate unchanged', async () => {
   const boom = new Error('disk on fire')
   const { service } = makeService({ applySettings: async () => { throw boom } })
   await assert.rejects(() => service.update({}), error => error === boom)
-})
-
-test('selfTest forwards to the dep (round 53)', async () => {
-  const { service } = makeService({ selfTest: async () => ({ injected: true, triggerId: 'feishu-om_selftest-1', sessionId: 's1' }) })
-  const out = await service.selfTest()
-  assert.equal(out.triggerId, 'feishu-om_selftest-1')
-})
-
-test('selfTest returns the original start error from both HTTP error shapes', async () => {
-  for (const field of ['status', 'statusCode']) {
-    const err = Object.assign(new Error('no feishu chat on record yet'), { [field]: 400 })
-    const { service } = makeService({ selfTest: async () => { throw err } })
-    await assert.rejects(() => service.selfTest(), error => error.code === 'self-test/unavailable'
-      && error.message === err.message && error.details !== undefined)
-  }
 })
 
 test('listOwners projects registry rows to plain JSON', async () => {
@@ -231,14 +226,12 @@ test('listWorkspaces returns empty array when deps give nothing', async () => {
   assert.deepEqual(await service.listWorkspaces(), [])
 })
 
-test('startFeishuRegister is discoverable and delegates', async () => {
-  let called = 0
-  const { service } = makeService({ startFeishuRegister: async () => { called += 1; return { started: true } } })
+test('the settings service only exposes the official IM status through settings read', async () => {
+  const { service } = makeService()
   const methods = remoteMethods(service).map(m => m.method)
-  assert.ok(methods.includes('startFeishuRegister'), 'startFeishuRegister discoverable')
-  const result = await service.startFeishuRegister()
-  assert.deepEqual(result, { started: true })
-  assert.equal(called, 1)
+  assert.ok(methods.includes('read'))
+  assert.equal(methods.includes('startFeishuRegister'), false)
+  assert.equal(methods.includes('selfTest'), false)
 })
 
 

@@ -60,7 +60,7 @@ function routerFixture({ forkImpl } = {}) {
   }
   const router = new Router({ store, registry, sessions, now: () => new Date(nowMs).toISOString() })
   const advance = ms => { nowMs += ms }
-  return { router, registry, store, calls, advance, cleanup: () => { store.close(); rmSync(dir, { recursive: true, force: true }) } }
+  return { router, registry, store, calls, sessions, advance, cleanup: () => { store.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
 /** Routes one task to owner W and puts it into person/confirm with a fork action (the L2 proposal). */
@@ -291,6 +291,108 @@ test('确认超时：person/confirm 超过 24h 未确认自动取消（done）�
     await router.tick()
     assert.equal(router.listOutbox().filter(r => r.body && r.body.includes('已取消')).length, rowsAfter)
   } finally { cleanup() }
+})
+
+test('旧确认过期时 L1 预设不存在：只通知原负责人会话且不创建 L1', async () => {
+  const f = routerFixture()
+  try {
+    f.sessions.hasPreset = async preset => {
+      assert.equal(preset, 'hub-bot-router')
+      return false
+    }
+    const create = f.sessions.create
+    f.sessions.create = async request => {
+      if (request.agentPreset === 'hub-bot-router') throw Object.assign(new Error('Unknown agent preset: hub-bot-router'), { code: 'agent-preset/not-found' })
+      return create(request)
+    }
+    const { owner, ticketId } = await seedPendingFork({ router: f.router })
+    const sessionId = f.registry.get(owner.id).sessionId
+    f.advance(CONFIRM_TIMEOUT_MS + 1000)
+    await f.router.tick()
+    const notice = f.router.listOutbox().find(row => row.kind === 'reply' && row.body.includes('已取消') && row.body.includes(ticketId))
+    assert.equal(f.router.getTicket(ticketId).confirmOutcome.kind, 'timeout')
+    assert.equal(notice?.to, 'owner:' + owner.id)
+    assert.equal(notice?.sessionId, sessionId)
+    assert.equal(notice?.state, 'sent')
+    assert.deepEqual(f.calls.prompt.filter(row => row.requestId === notice.requestId).map(row => row.sessionId), [sessionId])
+    assert.equal(f.registry.get('chief').sessionId, null)
+    await f.router.tick()
+    assert.equal(f.calls.prompt.filter(row => row.requestId === notice.requestId).length, 1)
+  } finally { f.cleanup() }
+})
+
+test('确认超时写入通知失败时回滚取消，重试不丢通知', async () => {
+  const f = routerFixture()
+  try {
+    const { ticketId } = await seedPendingFork({ router: f.router })
+    const enqueue = f.router.runner.enqueue.bind(f.router.runner)
+    f.router.runner.enqueue = row => {
+      if (row.kind === 'reply' && row.body.includes('已取消')) throw new Error('fixture outbox write failed')
+      return enqueue(row)
+    }
+    f.advance(CONFIRM_TIMEOUT_MS + 1000)
+    await assert.rejects(f.router.tick(), /fixture outbox write failed/)
+    assert.equal(f.router.getTicket(ticketId).stage, 'person/confirm')
+    assert.equal(f.router.listOutbox().filter(row => row.kind === 'reply' && row.body.includes(ticketId)).length, 0)
+    f.router.runner.enqueue = enqueue
+    await f.router.tick()
+    assert.equal(f.router.getTicket(ticketId).confirmOutcome.kind, 'timeout')
+    assert.equal(f.router.listOutbox().filter(row => row.kind === 'reply' && row.body.includes(ticketId)).length, 1)
+  } finally { f.cleanup() }
+})
+
+test('L1 预设可用或状态不可核实时，确认超时继续使用原 L1 出口', async () => {
+  for (const availability of ['available', 'unknown']) {
+    const f = routerFixture()
+    try {
+      f.sessions.hasPreset = async () => {
+        if (availability === 'unknown') throw new Error('fixture preset registry unavailable')
+        return true
+      }
+      const { ticketId } = await seedPendingFork({ router: f.router })
+      f.advance(CONFIRM_TIMEOUT_MS + 1000)
+      await f.router.tick()
+      const notice = f.router.listOutbox().find(row => row.kind === 'reply' && row.body.includes('已取消') && row.body.includes(ticketId))
+      assert.equal(notice?.to, 'dsh:session:chief')
+      assert.equal(notice?.state, 'sent')
+      assert.equal(f.calls.prompt.filter(row => row.requestId === notice.requestId).length, 1)
+    } finally { f.cleanup() }
+  }
+})
+
+test('确认超时不会把通知改投可能立即回收的临时负责人', async () => {
+  const f = routerFixture()
+  try {
+    f.sessions.hasPreset = async () => false
+    const owner = f.registry.create({ kind: 'scratch' })
+    const work = await f.router.routeToOwner({ ownerId: owner.id, message: '临时事项' })
+    f.router.tasks.askConfirm({ ticketId: work.ticketId, question: '等待确认' })
+    f.advance(CONFIRM_TIMEOUT_MS + 1000)
+    await f.router.tick()
+    const notice = f.router.listOutbox().find(row => row.kind === 'reply' && row.body.includes('已取消') && row.body.includes(work.ticketId))
+    assert.equal(notice?.to, 'dsh:session:chief')
+    assert.equal(f.calls.prompt.some(row => row.requestId === notice?.requestId && row.sessionId === f.registry.get(owner.id).sessionId), false)
+  } finally { f.cleanup() }
+})
+
+test('过期通知等待投递时负责人改绑，不向旧会话或未经确认的新会话投递', async () => {
+  const f = routerFixture()
+  try {
+    f.sessions.hasPreset = async () => false
+    const { owner, ticketId } = await seedPendingFork({ router: f.router })
+    const oldSession = f.registry.get(owner.id).sessionId
+    f.sessions.ownerPreset = async sessionId => {
+      assert.equal(sessionId, oldSession)
+      f.registry.bindSession(owner.id, 'session-replacement')
+      return 'hub-bot-owner'
+    }
+    f.advance(CONFIRM_TIMEOUT_MS + 1000)
+    await f.router.tick()
+    const notice = f.router.listOutbox().find(row => row.kind === 'reply' && row.body.includes('已取消') && row.body.includes(ticketId))
+    assert.equal(notice?.to, 'owner:' + owner.id)
+    assert.notEqual(notice?.state, 'sent')
+    assert.equal(f.calls.prompt.filter(row => row.requestId === notice?.requestId).length, 0)
+  } finally { f.cleanup() }
 })
 
 test('fork 会话与原会话互不干扰：fork 只读源会话事件，原会话不收到任何注入', async () => {

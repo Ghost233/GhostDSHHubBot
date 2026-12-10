@@ -40,7 +40,11 @@ export function insertOutbox(store, row, now = () => Date.now()) {
     throw new Error('insertOutbox: state-required — every outbox row must declare its delivery state (queued/held/recorded)')
   }
   const createdAt = new Date(now()).toISOString()
-  const full = { attempts: 0, nextRetryAt: null, ...row, id: row.id ?? 'out-' + randomUUID(), createdAt }
+  const full = { attempts: 0, nextRetryAt: null, ...row, id: row.id ?? 'out-' + randomUUID(), createdAt,
+    // Record transport at creation, including new replies to messages retained from the former sender.
+    ...(row.kind === 'reply' && typeof row.to === 'string' && row.to.startsWith('feishu:')
+      && { feishuTransport: 'official-im', imAttempt: 1 }),
+  }
   store.db.prepare('INSERT INTO outbox (id, value, at) VALUES (?, ?, ?)').run(full.id, JSON.stringify(full), createdAt)
   return full
 }
@@ -63,12 +67,20 @@ function failedOutboxGroups(store, ids) {
   const groups = new Map()
   for (const { value } of store.db.prepare('SELECT value FROM outbox').all()) {
     const row = JSON.parse(String(value))
-    if (row.state !== 'failed') continue
+    const oldRefusedReport = row.state === 'recorded' && isRefusedFeishuReport(row)
+    if (row.state !== 'failed' && !oldRefusedReport) continue
     const headId = row.settledWith ?? row.id
     if (!groups.has(headId)) groups.set(headId, [])
     groups.get(headId).push(row)
   }
   return [...groups].filter(([, rows]) => ids === null || rows.some(row => ids.includes(row.id)))
+}
+
+function isRefusedFeishuReport(row) {
+  return ['feishu-round-report', 'feishu-topic-link', 'feishu-topic-conclusion'].includes(row.kind)
+    && row.deliveryStatus === 'failed' && Number.isSafeInteger(row.imAttempt)
+    && row.lastImRejection?.attempt === row.imAttempt
+    && ['platform-refused', 'host-capacity'].includes(row.lastImRejection?.reason)
 }
 
 /**
@@ -88,7 +100,11 @@ export function retryOutboxRows(store, ids = null, now = () => new Date().toISOS
       if (frozen.length !== rows.length || rows.some(row => !memberIds.has(row.id))) continue
       for (const { originState, ...row } of rows) {
         const ordinary = Number.isSafeInteger(row.notificationWindowMs) && row.notificationWindowMs > 0
-        updateOutboxRow(store, { ...row, state: ordinary ? 'held' : originState ?? 'queued',
+        const refusedFeishu = isRefusedFeishuReport(row) || (row.kind === 'reply' && row.feishuTransport === 'official-im'
+          && row.deliveryStatus === 'failed' && row.retryable === true && row.lastImRejection?.attempt === row.imAttempt)
+        updateOutboxRow(store, { ...row, state: ordinary ? 'held' : originState ?? (isRefusedFeishuReport(row) ? 'recorded' : 'queued'),
+          ...(refusedFeishu && { deliveryStatus: 'pending', imAttempt: row.imAttempt + 1, imDispatchStartedAt: null,
+            receiptCheckedAt: null, nextCheckAt: null }),
           ...(ordinary && { notificationRetry: true, notificationRetryAt: now() }), attempts: 0, nextRetryAt: null, lastError: null })
       }
       retried += rows.length
@@ -223,18 +239,21 @@ async function deliverRecordedRepliesPass({ store, logger, now, channel, prefix,
       delivered++
     } catch (error) {
       if (store.closed) break
-      const attempts = (row.attempts ?? 0) + 1
+      const raw = store.db.prepare('SELECT value FROM outbox WHERE id = ?').get(row.id)
+      const latest = raw && JSON.parse(String(raw.value))
+      if (latest?.state !== 'recorded') continue
+      const attempts = (latest.attempts ?? 0) + 1
       logger.warn('hub-bot %s: reply to %s failed (%s)', channel, row.to, error?.message ?? error)
       if (attempts >= maxAttempts) {
         // 死信（failed）: 记下原 state（originState）——面板「重投」时好回到正确的投递通道
         // （queued 走主循环 / recorded 走回投扫描），不用猜。
-        updateOutboxRow(store, { ...row, state: 'failed', originState: row.state, attempts, lastError: String(error?.message ?? error) })
+        updateOutboxRow(store, { ...latest, state: 'failed', originState: latest.state, attempts, lastError: String(error?.message ?? error) })
         insertOutbox(store, {
-          ticketId: row.ticketId ?? null, kind: 'system-problem', to: 'chief',
-          body: channel + ' reply ' + row.id + ' failed ' + attempts + ' times in a row (' + row.to + ')', state: 'recorded',
+          ticketId: latest.ticketId ?? null, kind: 'system-problem', to: 'chief',
+          body: channel + ' reply ' + latest.id + ' failed ' + attempts + ' times in a row (' + latest.to + ')', state: 'recorded',
         })
       } else {
-        updateOutboxRow(store, { ...row, attempts, lastError: String(error?.message ?? error) })
+        updateOutboxRow(store, { ...latest, attempts, lastError: String(error?.message ?? error) })
       }
     }
   }
@@ -313,7 +332,7 @@ export class OutboxRunner {
       const isolatedLane = ['workspace-github-update', 'division-ready', 'cross-repo-summary', 'native-watch-notice',
         'workspace-feishu-followup', 'workspace-feishu-topic-discussion', 'workspace-feishu-topic-review'].includes(row.kind)
       const key = row.kind === 'topic-analysis' ? 'topic:' + row.sessionId
-        : ['workspace-feishu-stop', 'workspace-feishu-steer', 'topic-memory'].includes(row.kind) ? row.id
+        : ['workspace-feishu-stop', 'workspace-feishu-steer', 'topic-memory', 'topic-execution'].includes(row.kind) ? row.id
         : channelReply ? 'reply:' + row.to : isolatedLane ? row.kind + ':' + (row.ticketId ?? row.id)
         : row.ticketId ?? (ownerLane ? row.kind + ':' + row.to : '')
       if (!groups.has(key)) groups.set(key, [])
@@ -418,7 +437,7 @@ export class OutboxRunner {
     const groups = this.#pendingByTicket({ kind, excludeKind, ticketIds })
     // Interrupts must not wait behind a blocked ordinary prompt.
     const ordered = [...groups].sort(([, a], [, b]) => Number(b[0].kind === 'stop') - Number(a[0].kind === 'stop'))
-    const isIndependent = row => ['workspace-division', 'workspace-feishu-steer', 'topic-memory'].includes(row.kind)
+    const isIndependent = row => ['workspace-division', 'workspace-feishu-steer', 'topic-memory', 'topic-execution'].includes(row.kind)
     const independent = []
     // A slow admission must not delay a sibling division or Steer verification.
     const other = async () => {
@@ -483,6 +502,9 @@ export class OutboxRunner {
       return true
     } catch (error) {
       if (this.store.closed) return true
+      const latest = this.#readRow(row.id)
+      if (latest?.state !== 'queued' || latest.settledWith != null) return true
+      row = latest
       // A permanent failure (e.g. the ticket's authorization record is missing — 票面权威) must not be
       // retried: it fails out immediately and is reported as a system problem like any 3rd failure.
       // S07: 失败只推进队头的 attempts 阶梯，成员保持 queued 且成员表原样不动——下一次尝试（或重启后的

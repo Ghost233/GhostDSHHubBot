@@ -4,6 +4,7 @@
 
 const API = '/hub-bot/api/'
 const REFRESH_MS = 5000
+const REFRESH_TIMEOUT_MS = 10000
 
 /* ---------- token ---------- */
 function readToken() {
@@ -25,6 +26,7 @@ async function api(route, opts = {}) {
     method: opts.method ?? 'GET',
     headers: { 'x-hub-bot-token': requestToken, ...(opts.body ? { 'content-type': 'application/json' } : {}) },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
+    signal: opts.signal,
   })
   if (res.status === 401 && requestToken === token) {
     token = ''
@@ -32,7 +34,10 @@ async function api(route, opts = {}) {
     showTokenGate('token 无效，请重新输入。')
   }
   if (!token || requestToken !== token) throw new Error('unauthorized')
-  const body = await res.json().catch(() => null)
+  const body = await res.json().catch(() => {
+    if (opts.signal?.aborted && opts.signal.reason?.name === 'TimeoutError') throw opts.signal.reason
+    return null
+  })
   if (!res.ok) throw Object.assign(new Error(body?.error ?? ('HTTP ' + res.status)), { status: res.status })
   if (!body) throw new Error('服务返回的数据无法读取。')
   return body
@@ -76,6 +81,8 @@ const ticketOperations = new Set()
 const timerOperations = new Set()
 const switchOperations = new Set()
 const openDetails = new Set()
+const githubDrafts = new Map()
+let pendingGithubFocus = null
 let boardKey = null
 let ownerKey = null
 let timerKey = null
@@ -105,18 +112,9 @@ function renderConnectionStatus(health) {
 function healthProblems(health) {
   const items = []
   const feishu = health.feishu ?? {}
-  // 未绑上时的待办：绑定流过期/失败优先说清「哪一步没走完」，否则才说凭据缺失/无效（同一件事不重复报）。
-  if (feishu.enabled && feishu.transport === 'dsh-im') {
-    if (feishu.error) items.push(feishu.error)
-    else if (feishu.credentialState !== 'ok') items.push('未找到 DSH 官方 IM 来源 — 请到机器人页面检查')
-    else if (feishu.wsState === 'off') items.push('DSH 官方 IM 未连接')
-  } else if (feishu.enabled && feishu.credentialState !== 'ok') {
-    if (feishu.registration === 'expired') items.push('飞书绑定未完成（二维码已过期）— 到连接页重新生成二维码')
-    else if (feishu.registration === 'failed') items.push('飞书绑定失败' + (feishu.registrationError ? '：' + feishu.registrationError : ''))
-    else items.push('飞书凭据' + (feishu.credentialState === 'missing' ? '缺失' : '无效') + ' — 到连接页重新扫码')
-  }
-  // 已绑定：只有真的连不上（failed/off）才算待办；connecting/reconnecting 是瞬时过程，保持安静不报警。
-  if (feishu.enabled && feishu.transport !== 'dsh-im' && feishu.credentialState === 'ok' && (feishu.wsState === 'failed' || feishu.wsState === 'off')) items.push('飞书长连接未建立')
+  if (feishu.enabled && feishu.error) items.push(feishu.error)
+  else if (feishu.enabled && feishu.credentialState !== 'ok') items.push('请在 DSH 的 Bots 页面核对官方 IM 来源')
+  else if (feishu.enabled && feishu.wsState !== 'connected') items.push('DSH 官方 IM 未连接')
   const gh = health.github ?? {}
   if (gh.enabled && gh.lastPollError) items.push('GitHub 轮询最近失败：' + gh.lastPollError)
   const ob = health.outbox ?? {}
@@ -147,6 +145,66 @@ const memoryStatusText = {
   unconfirmed: '提交或索引待核实', failed: '保存或索引失败', saved: '已保存且可检索',
 }
 
+function topicExecutionLink(ticket, entry) {
+  const sessionId = entry.topicExecutionResult?.sessionId ?? (entry.topicWait?.kind === 'execution' && entry.topicWait.sessionId)
+  if (!sessionId) return null
+  const query = new URLSearchParams({ hubBotOwner: ticket.owner, hubBotExecution: ticket.id, hubBotRound: String(entry.round) })
+  return el('a', { href: '/?' + query, target: '_blank', rel: 'noopener noreferrer', class: 'btn session-link',
+    title: sessionId }, text('打开第 ' + entry.round + ' 轮执行会话'))
+}
+
+function feishuReportDetails(report) {
+  const { origin, deliveries, discussion, followups = [] } = report
+  const statuses = { pending: '待发送', publishing: '正在发送', unknown: '送达待核对', sent: '飞书已确认', failed: '发送失败' }
+  const verdict = { pass: '验收通过', return: '退回返工', 'needs-decision': '待决定' }
+  const unknown = deliveries.filter(row => row.deliveryStatus === 'unknown').length
+    + (discussion?.replies.filter(row => row.state === 'unknown').length ?? 0)
+  const detail = el('details', { 'data-hb-feishu-report': '' }, el('summary', {}, text('飞书回报' + (unknown ? ' · 送达待核对 ' + unknown : ''))))
+  if (origin) detail.append(detailRow('原话题', [origin.chatId, origin.threadId, origin.rootId].join(' · ')))
+  for (const row of deliveries) {
+    const label = row.resultVersion ? '最终汇总' : row.divisionId + ' · 第 ' + row.round + ' 轮 · ' + verdict[row.decision]
+    detail.append(detailRow(label, (row.awaitingSummary ? '待补公开摘要' : statuses[row.deliveryStatus] ?? '送达待核对') + ' · '
+      + (row.receipt?.messageIds?.join(', ') || row.operationId)))
+  }
+  if (followups.length) {
+    const states = { organizing: 'L2 整理中', queued: '待送原会话', unconfirmed: '原会话受理待核实',
+      sent: '原会话已受理', 'needs-clarification': '需要澄清' }
+    const reasons = { 'incomplete-content': '材料不完整', 'analysis-unavailable': '原分析会话不可用',
+      'topic-mismatch': '原话题不匹配', 'unverified-reference': '引用目标无法确认', 'division-mismatch': '分工不匹配',
+      'stale-round': '分工轮次已变化', 'parent-summary': '请明确分工', 'division-unavailable': '分工会话不可用',
+      'organizer-no-result': 'L2 未提交整理结果' }
+    const list = el('ol', {})
+    for (const row of followups) {
+      const item = el('details', { 'data-hb-feishu-followup': row.triggerId },
+        el('summary', {}, text('追问 · ' + (states[row.state] ?? row.state ?? '状态待核实'))))
+      item.append(detailRow('消息编号', row.messageId ?? row.messageKey ?? row.triggerId))
+      if (row.at) item.append(detailRow('时间', fmtTime(row.at)))
+      if (typeof row.message === 'string') item.append(detailRow('原文', row.message))
+      if (row.reference?.messageId) item.append(detailRow(
+        row.reference.messageId === origin?.rootId ? '平台父消息（话题根，引用未确认）' : '平台父消息', row.reference.messageId))
+      if (row.target?.divisionId) item.append(detailRow('分工', row.target.divisionId))
+      if (row.target?.analysisId) item.append(detailRow('分析工单', row.target.analysisId))
+      if (Number.isSafeInteger(row.target?.round)) item.append(detailRow('轮次', '第 ' + row.target.round + ' 轮'))
+      if (row.target?.sessionId) item.append(detailRow('原生会话', row.target.sessionId))
+      if (row.reason) item.append(detailRow('原因', reasons[row.reason] ?? row.reason))
+      list.append(el('li', {}, item))
+    }
+    detail.append(el('p', {}, text('飞书追问')), list)
+  }
+  if (discussion) {
+    detail.append(detailRow('独立飞书专题', [discussion.threadId, discussion.rootId].join(' · ')))
+    const intake = { queued: '等待原生专题', unconfirmed: '原生受理待核对', sent: '原生专题已受理',
+      'pending-review': '待 L2 核对', failed: '投递原生专题失败', recorded: '未送达原生专题' }
+    for (const row of discussion.replies) {
+      const status = row.operationId ? statuses[row.state] ?? '送达待核对' : intake[row.state] ?? '等待原生专题'
+      const receipt = row.receipt?.messageIds?.join(', ') || row.operationId
+      detail.append(detailRow('专题补充 ' + (row.messageId || row.triggerId), status + (receipt ? ' · ' + receipt : '')))
+      if (row.sessionId) detail.append(detailRow('原生专题会话', row.sessionId))
+    }
+  }
+  return detail
+}
+
 function ticketDetails(t) {
   const box = el('div', { class: 'ticket-details' })
   if (t.message) box.append(detailRow('原文', t.message))
@@ -156,6 +214,8 @@ function ticketDetails(t) {
   if (t.workerSession?.sessionId) box.append(detailRow('执行会话', t.workerSession.sessionId))
   if (t.topicSessionId) {
     box.append(detailRow('当前轮次', '第 ' + t.round + ' 轮'))
+    const currentExecution = topicExecutionLink(t, t)
+    if (currentExecution) box.append(currentExecution)
     if (t.assignment) box.append(detailRow('本轮交办', t.assignment))
     if (t.memory) box.append(detailRow('OpenViking 经验', memoryStatusText[t.memory.status] + (t.memory.uri ? ' · ' + t.memory.uri : '')))
     if (t.report?.experience) {
@@ -165,6 +225,8 @@ function ticketDetails(t) {
     if (t.stage === 'done' && t.report?.evidence) box.append(detailRow('在原专题续办', '续办 ' + t.id + '：新工作'))
     for (const round of t.roundHistory ?? []) {
       const history = el('details', {}, el('summary', {}, text('第 ' + round.round + ' 轮 · 已结案')))
+      const execution = topicExecutionLink(t, round)
+      if (execution) history.append(execution)
       if (round.assignment) history.append(detailRow('交办', round.assignment))
       history.append(detailRow('结论', round.report.summary), detailRow('证据', round.report.evidence),
         detailRow('结案时间', fmtTime(round.closedAt)))
@@ -188,30 +250,8 @@ function ticketDetails(t) {
   }
   if (t.summaryDelivery) box.append(detailRow('父单汇总投递',
     delivery[t.summaryDelivery.state] + (t.summaryDelivery.reason ? ' · ' + t.summaryDelivery.reason : '')))
-  if (t.feishuReport) {
-    const { origin, deliveries, discussion } = t.feishuReport
-    const statuses = { pending: '待发送', publishing: '正在发送', unknown: '送达待核对', sent: '飞书已确认', failed: '发送失败' }
-    const unknown = deliveries.filter(row => row.deliveryStatus === 'unknown').length
-      + (discussion?.replies.filter(row => row.state === 'unknown').length ?? 0)
-    const detail = el('details', {}, el('summary', {}, text('飞书回报' + (unknown ? ' · 送达待核对 ' + unknown : ''))))
-    if (origin) detail.append(detailRow('原话题', [origin.chatId, origin.threadId, origin.rootId].join(' · ')))
-    for (const row of deliveries) {
-      const label = row.resultVersion ? '最终汇总' : row.divisionId + ' · 第 ' + row.round + ' 轮 · ' + verdict[row.decision]
-      detail.append(detailRow(label, (statuses[row.deliveryStatus] ?? '送达待核对') + ' · '
-        + (row.receipt?.messageIds?.join(', ') || row.operationId)))
-    }
-    if (discussion) {
-      detail.append(detailRow('独立飞书专题', [discussion.threadId, discussion.rootId].join(' · ')))
-      const intake = { queued: '等待原生专题', unconfirmed: '原生受理待核对', sent: '原生专题已受理',
-        'pending-review': '待 L2 核对', failed: '投递原生专题失败', recorded: '未送达原生专题' }
-      for (const row of discussion.replies) {
-        const status = row.operationId ? statuses[row.state] ?? '送达待核对' : intake[row.state] ?? '等待原生专题'
-        const receipt = row.receipt?.messageIds?.join(', ') || row.operationId
-        detail.append(detailRow('专题补充 ' + (row.messageId || row.triggerId), status + (receipt ? ' · ' + receipt : '')))
-      }
-    }
-    box.append(detail)
-  }
+  if (t.feishuReport) box.append(feishuReportDetails(t.feishuReport))
+  if (t.githubCi?.length) box.append(githubCiDetail(t.githubCi))
   if (t.canBindGitHubResult) box.append(githubResultDetail(t))
   for (const a of t.assignments ?? []) box.append(detailRow('Assignment', a.state + ' · ' + fmtTime(a.startedAt) + (a.endedAt ? ' → ' + fmtTime(a.endedAt) : '') + (a.endedReason ? ' (' + a.endedReason + ')' : '')))
   if (t.report) {
@@ -230,20 +270,53 @@ function ticketDetails(t) {
   return box
 }
 
+function githubCiDetail(runs) {
+  const status = { queued: '排队中', in_progress: '运行中', completed: '已完成', waiting: '等待中', pending: '待运行',
+    requested: '已请求', success: '通过', failure: '失败', cancelled: '已取消', timed_out: '超时', neutral: '中性',
+    skipped: '已跳过', action_required: '需处理', stale: '已过期', startup_failure: '启动失败', other: '其他' }
+  return el('details', {}, el('summary', {}, text('GitHub Actions · ' + runs.length + ' 条记录')),
+    el('ol', {}, ...runs.map(run => {
+      const label = [run.repo, '运行 ' + run.runId, '第 ' + run.runAttempt + ' 次尝试'].filter(Boolean).join(' · ')
+      const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+\/attempts\/\d+$/.test(run.url ?? '')
+        ? el('a', { href: run.url, target: '_blank', rel: 'noopener noreferrer' }, text(label)) : text(label)
+      const state = [status[run.status], status[run.conclusion], run.historical && '历史尝试'].filter(Boolean).join(' · ')
+      return el('li', {}, link, text(' · ' + state + ' · '),
+        el('time', { datetime: run.updatedAt }, text(fmtTime(run.updatedAt))),
+        text(' · '), el('code', { title: run.headSha }, text(run.headSha?.slice(0, 12))))
+    })))
+}
+
+function feishuSummaryField() {
+  return el('label', { class: 'feishu-closure-field' }, text('回飞书原话题的结案摘要（必填，限单行 300 字）'),
+    el('input', { type: 'text', name: 'feishuSummary', required: '', maxlength: '300', pattern: '.*\\S.*' }))
+}
+
 function githubResultDetail(ticket) {
   const result = ticket.githubResult
+  const targetDraftKey = JSON.stringify([ticket.owner, ticket.id, 'targets'])
+  const resultDraftKey = JSON.stringify([ticket.owner, ticket.id, ticket.round ?? null, ticket.resultVersion ?? null, 'result'])
+  const targetDraft = githubDrafts.get(targetDraftKey) ?? {}
+  const resultDraft = githubDrafts.get(resultDraftKey) ?? {}
+  const remember = (key, patch) => githubDrafts.set(key, { ...githubDrafts.get(key), ...patch })
   const delivery = result?.delivery
   const history = (ticket.roundHistory ?? []).filter(round => round.githubResult)
   const hasUnconfirmedHistory = history.some(round => round.githubResult.state === 'unknown')
-  const preparing = result?.primary && ticket.stage === 'done' && ticket.resultVersion && !delivery
+  const expired = delivery?.state === 'draft' && Date.parse(delivery.expiresAt) <= Date.now()
+  const reprepare = expired || delivery?.canPrepareAgain
+  const preparing = result?.primary && ticket.stage === 'done' && ticket.resultVersion && (!delivery || reprepare)
   const closing = result?.primary && ticket.stage === 'person/review' && !ticket.divisions
-  const panel = el('details', delivery || preparing || hasUnconfirmedHistory ? { open: '' } : {},
+  const isOpen = targetDraft.open ?? Boolean(delivery || preparing || hasUnconfirmedHistory)
+  const panel = el('details', { 'data-hb-github-result': '', 'data-hb-github-result-key': resultDraftKey,
+    ...(isOpen && { open: '' }) },
     el('summary', {}, text('GitHub 结案回报')))
+  if (result?.primary) panel.append(detailRow('当前已关联主目标', result.primary))
+  panel.addEventListener('toggle', () => { if (panel.isConnected) remember(targetDraftKey, { open: panel.open }) })
   const status = el('p', { role: 'status' })
   const error = el('p', { role: 'alert' })
   const controls = el('fieldset')
-  const urls = listField(result?.targets.map(item => item.url))
-  const primary = el('select')
+  const urls = listField(targetDraft.urls === undefined ? result?.targets.map(item => item.url) : targetDraft.urls.split('\n'))
+  urls.setAttribute('data-hb-github-field', 'urls')
+  const primary = el('select', { 'data-hb-github-field': 'primary' })
   const labels = { draft: '待确认草稿', pending: '待发送', published: '已发布',
     unknown: '送达待核实', failed: '未送达', superseded: '已被后续轮次替换' }
   const deliveryStatus = receipt => [labels[receipt.state], receipt.reason].filter(Boolean).join(' · ')
@@ -251,41 +324,56 @@ function githubResultDetail(ticket) {
     action, target: receipt.target, resultVersion: receipt.resultVersion,
   })
   function readTargets() { return [...new Set(readList(urls))] }
-  function syncTargets() {
+  function syncTargets(preferred = primary.value || result?.primary) {
     const targets = readTargets()
-    const oldPrimary = primary.value || result?.primary
     primary.replaceChildren(el('option', { value: '' }, text('请选择主目标')),
       ...targets.map(url => el('option', { value: url }, text(url))))
-    primary.value = targets.includes(oldPrimary) ? oldPrimary : targets.length === 1 ? targets[0] : ''
+    primary.value = targets.includes(preferred) ? preferred : targets.length === 1 ? targets[0] : ''
   }
-  urls.addEventListener('input', syncTargets)
-  syncTargets()
-  async function action(request) {
+  urls.addEventListener('input', () => { syncTargets(); remember(targetDraftKey, { urls: urls.value, primary: primary.value }) })
+  primary.addEventListener('change', () => remember(targetDraftKey, { urls: urls.value, primary: primary.value }))
+  syncTargets(targetDraft.primary)
+  async function action(request, draftKey, fields = []) {
     if (controls.disabled) return
+    const submittedDraft = { ...githubDrafts.get(draftKey) }
     controls.disabled = true
     error.textContent = ''
     try {
       await api('github/result', { method: 'POST', body: { ticketId: ticket.id, ...request } })
+      const currentDraft = githubDrafts.get(draftKey)
+      if (currentDraft) {
+        const remaining = { ...currentDraft }
+        for (const field of fields) if (remaining[field] === submittedDraft[field]) delete remaining[field]
+        if (Object.keys(remaining).length) githubDrafts.set(draftKey, remaining)
+        else githubDrafts.delete(draftKey)
+      }
       await refreshAfterAction()
     } catch (failure) { error.textContent = failure.message }
     finally { controls.disabled = false }
   }
   const form = el('form', { onsubmit: event => {
     event.preventDefault()
-    void action({ action: 'bind', targets: readTargets(), primary: primary.value || null })
+    void action({ action: 'bind', targets: readTargets(), primary: primary.value || null }, targetDraftKey, ['urls', 'primary'])
   } })
   form.append(el('label', {}, text('关联 Issue 或 PR（每行一个完整地址）'), urls),
     el('label', {}, text('主目标'), primary), el('button', { type: 'submit', class: 'btn' }, text('保存关联')))
   controls.append(form)
   if (preparing || closing) {
-    const buttonLabel = preparing ? '确认公开回报内容' : '验收结案'
+    const sendFeishu = closing && ticket.requiresFeishuSummary
+    const buttonLabel = reprepare ? '重新准备公开回报' : preparing ? '确认公开回报内容'
+      : sendFeishu ? '验收并回飞书原话题' : '验收结案'
     const summary = el('input', { type: 'text', name: 'githubPublicSummary', maxlength: '300',
-      ...(preparing && { required: '', pattern: '.*\\S.*' }) })
+      'data-hb-github-field': 'summary', ...(preparing && { required: '', pattern: '.*\\S.*' }) })
     const evidence = listField([])
     evidence.name = 'githubPublicEvidence'
+    evidence.setAttribute('data-hb-github-field', 'evidence')
+    summary.value = resultDraft.summary ?? ''
+    evidence.value = resultDraft.evidence ?? ''
+    summary.addEventListener('input', () => remember(resultDraftKey, { summary: summary.value }))
+    evidence.addEventListener('input', () => remember(resultDraftKey, { evidence: evidence.value }))
     evidence.required = Boolean(preparing)
     evidence.addEventListener('input', () => evidence.setCustomValidity(''))
-    controls.append(el('form', { 'aria-label': buttonLabel, onsubmit: event => {
+    const resultForm = el('form', { method: 'post', 'aria-label': buttonLabel, onsubmit: event => {
       event.preventDefault()
       const publicEvidence = readList(evidence)
       if (preparing) {
@@ -294,25 +382,38 @@ function githubResultDetail(ticket) {
           evidence.reportValidity()
           return
         }
-        if (window.confirm('确认此结论和证据可发布到以下 GitHub 目标？已授权自动回报的仓库将自动发布。\n\n' + result.primary)) {
+        const prompt = reprepare ? '重新准备原目标的草稿？保存后还需确认发布。'
+          : '确认此结论和证据可发布到以下 GitHub 目标？已授权自动回报的仓库将自动发布。'
+        if (window.confirm(prompt + '\n\n' + result.primary)) {
           void action({ action: 'prepare', resultVersion: ticket.resultVersion, target: result.primary,
-            githubPublicSummary: summary.value.trim(), githubPublicEvidence: publicEvidence })
+            githubPublicSummary: summary.value.trim(), githubPublicEvidence: publicEvidence }, resultDraftKey, ['summary', 'evidence'])
         }
         return
       }
-      if (window.confirm('验收结案 · ' + result.primary)) void resolveTicket(ticket, 'accept', undefined, {
+      const feishuSummary = sendFeishu ? new FormData(event.currentTarget).get('feishuSummary').trim() : undefined
+      if (window.confirm(buttonLabel + ' · ' + result.primary)) void resolveTicket(ticket, 'accept', undefined, {
         ...(summary.value.trim() && { githubPublicSummary: summary.value.trim() }), githubPublicEvidence: publicEvidence,
+        ...(feishuSummary && { feishuSummary }),
       })
     } }, el('label', {}, text(preparing ? '公开结论（必填）' : '公开结论（可选）'), summary),
-    el('label', {}, text(preparing ? '已公开证据标识（必填，1 至 5 项，每行一项）' : '已公开证据标识（可选，每行一项）'), evidence),
-    el('button', { type: 'submit', class: 'btn primary' }, text(buttonLabel))))
+    el('label', {}, text(preparing ? '已公开证据标识（必填，1 至 5 项，每行一项）' : '已公开证据标识（可选，每行一项）'), evidence))
+    if (sendFeishu) {
+      const field = feishuSummaryField()
+      const input = field.querySelector('input')
+      input.setAttribute('data-hb-github-field', 'feishuSummary')
+      input.value = resultDraft.feishuSummary ?? ''
+      input.addEventListener('input', () => remember(resultDraftKey, { feishuSummary: input.value }))
+      resultForm.append(field)
+    }
+    resultForm.append(el('button', { type: 'submit', class: 'btn primary' }, text(buttonLabel)))
+    controls.append(resultForm)
   }
   if (delivery) {
-    status.textContent = deliveryStatus(delivery)
+    status.textContent = expired ? '草稿已过期，重新准备后可确认发布。' : deliveryStatus(delivery)
     if (delivery.url) panel.append(el('a', { href: delivery.url, target: '_blank', rel: 'noopener noreferrer' }, text(delivery.url)))
     if (delivery.state === 'draft') {
       controls.append(el('pre', { style: 'white-space:pre-wrap' }, text(delivery.draft)))
-      if (Date.parse(delivery.expiresAt) > Date.now()) controls.append(el('button', { type: 'button', class: 'btn primary', onclick: () => {
+      if (!expired) controls.append(el('button', { type: 'button', class: 'btn primary', onclick: () => {
         if (window.confirm('确认发布当前草稿 · ' + delivery.target)) void action(receiptAction('publish', delivery))
       } }, text('确认发布当前草稿')))
     }
@@ -369,6 +470,14 @@ function setTicketActionsDisabled(id, disabled) {
 
 function ticketActions(ticket) {
   if ((ticket.topicSessionId || ticket.canBindGitHubResult) && !ticket.githubResultLinked && ticket.stage === 'person/review') {
+    if (ticket.requiresFeishuSummary) {
+      const label = '验收并回飞书原话题'
+      return el('form', { class: 'row-actions feishu-closure-form', method: 'post', 'aria-label': label, onsubmit: event => {
+        event.preventDefault()
+        const feishuSummary = new FormData(event.currentTarget).get('feishuSummary').trim()
+        void resolveTicket(ticket, 'accept', undefined, { feishuSummary })
+      } }, feishuSummaryField(), el('button', { class: 'btn primary', type: 'submit' }, text(label)))
+    }
     return el('span', { class: 'row-actions' }, el('button', { class: 'btn primary', type: 'button', onclick: () => {
       if (window.confirm('已核对' + (ticket.round ? '第 ' + ticket.round + ' 轮' : '') + '的结论与证据，并结案？')) void resolveTicket(ticket, 'accept')
     } }, text('验收结案')))
@@ -401,28 +510,88 @@ function lazyTicketDetails(ticket) {
     el('summary', {}, text(ticket.report ? '查看报告与详情' : '查看详情')), content)
   let loadedDetail = false
   let loadingDetail = false
-  async function loadDetail() {
-    if (loadedDetail || loadingDetail) return
+  let reportKey = null
+  let refreshTimer = null
+  let generation = 0
+  const stopRefresh = () => {
+    if (refreshTimer) clearInterval(refreshTimer)
+    refreshTimer = null
+    document.removeEventListener('visibilitychange', refreshIfVisible)
+  }
+  function refreshIfVisible() {
+    if (!details.isConnected || !details.open) return stopRefresh()
+    if (!document.hidden) void loadDetail(true)
+  }
+  function refreshReport(report) {
+    const previous = content.querySelector('[data-hb-feishu-report]')
+    const nextKey = JSON.stringify(report ?? null)
+    if (!previous || !report || reportKey === nextKey) return
+    const selection = window.getSelection()
+    if (selection && !selection.isCollapsed && previous.contains(selection.anchorNode)) return
+    const opened = new Set([...previous.querySelectorAll('[data-hb-feishu-followup][open]')]
+      .map(item => item.getAttribute('data-hb-feishu-followup')))
+    const focused = document.activeElement?.closest('[data-hb-feishu-followup]')?.getAttribute('data-hb-feishu-followup')
+    const reportFocused = document.activeElement === previous.querySelector(':scope > summary')
+    const next = feishuReportDetails(report)
+    next.open = previous.open
+    for (const item of next.querySelectorAll('[data-hb-feishu-followup]')) {
+      item.open = opened.has(item.getAttribute('data-hb-feishu-followup'))
+    }
+    previous.replaceWith(next)
+    reportKey = nextKey
+    if (focused) {
+      const item = [...next.querySelectorAll('[data-hb-feishu-followup]')]
+        .find(entry => entry.getAttribute('data-hb-feishu-followup') === focused)
+      item?.querySelector(':scope > summary')?.focus()
+    } else if (reportFocused) next.querySelector(':scope > summary')?.focus()
+  }
+  async function loadDetail(background = false) {
+    if ((loadedDetail && !background) || loadingDetail) return
     loadingDetail = true
-    content.replaceChildren(el('p', { role: 'status', class: 'quiet' }, text('正在读取详情…')))
+    const requestedGeneration = generation
+    if (!background) content.replaceChildren(el('p', { role: 'status', class: 'quiet' }, text('正在读取详情…')))
     try {
       const detail = await api('tickets/detail?ticketId=' + encodeURIComponent(ticket.id))
+      if (requestedGeneration !== generation || !details.open || !details.isConnected) return
       if (detail.id !== ticket.id || detail.owner !== ticket.owner) throw new Error('工单记录不匹配。')
-      content.replaceChildren(ticketDetails(detail))
+      if (background) {
+        refreshReport(detail.feishuReport)
+        content.querySelector('[data-hb-report-refresh-error]')?.remove()
+      } else {
+        content.replaceChildren(ticketDetails(detail))
+        restoreGithubFocus(content)
+        reportKey = JSON.stringify(detail.feishuReport ?? null)
+      }
       loadedDetail = true
+      if (detail.feishuReport && !refreshTimer) {
+        refreshTimer = setInterval(refreshIfVisible, REFRESH_MS)
+        document.addEventListener('visibilitychange', refreshIfVisible)
+      }
     } catch (error) {
-      content.replaceChildren(el('p', { role: 'alert' }, text('无法读取任务详情：' + error.message)),
-        el('button', { type: 'button', class: 'btn', onclick: loadDetail }, text('重试')))
+      if (requestedGeneration !== generation || !details.open || !details.isConnected) return
+      if (background) {
+        const report = content.querySelector('[data-hb-feishu-report]')
+        if (report && !report.querySelector('[data-hb-report-refresh-error]')) {
+          report.append(el('p', { role: 'status', 'data-hb-report-refresh-error': '' }, text('飞书回报刷新失败，正在重试。')))
+        }
+      } else {
+        content.replaceChildren(el('p', { role: 'alert' }, text('无法读取任务详情：' + error.message)),
+          el('button', { type: 'button', class: 'btn', onclick: () => void loadDetail() }, text('重试')))
+      }
     } finally {
       loadingDetail = false
+      if (requestedGeneration !== generation && details.open && details.isConnected) void loadDetail()
     }
   }
   details.addEventListener('toggle', () => {
+    generation += 1
     if (details.open) {
       openDetails.add(ticket.id)
       void loadDetail()
     } else {
       openDetails.delete(ticket.id)
+      loadedDetail = false
+      stopRefresh()
     }
   })
   if (openDetails.has(ticket.id)) details.open = true
@@ -464,7 +633,36 @@ function ticketRow(t, prefix = '') {
   return row
 }
 
+function rememberGithubFocus(box) {
+  const active = document.activeElement
+  if (!active || !box.contains(active)) return
+  const panel = active.closest('[data-hb-github-result]')
+  const row = active.closest('.ticket-row')
+  const field = active.getAttribute('data-hb-github-field')
+  if (!panel || !row || !field) return
+  pendingGithubFocus = { rowId: row.id, field, resultKey: panel.getAttribute('data-hb-github-result-key'),
+    start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection }
+}
+
+function restoreGithubFocus(content) {
+  const pending = pendingGithubFocus
+  if (!pending || content.closest('.ticket-row')?.id !== pending.rowId) return
+  pendingGithubFocus = null
+  if (document.hidden || ![document.body, document.documentElement].includes(document.activeElement)) return
+  const panel = content.querySelector('[data-hb-github-result]')
+  if (!panel || !panel.open || (!['urls', 'primary'].includes(pending.field)
+    && panel.getAttribute('data-hb-github-result-key') !== pending.resultKey)) return
+  const field = [...panel.querySelectorAll('[data-hb-github-field]')]
+    .find(node => node.getAttribute('data-hb-github-field') === pending.field)
+  if (!field || field.disabled) return
+  field.focus({ preventScroll: true })
+  if (pending.start != null && typeof field.setSelectionRange === 'function') {
+    field.setSelectionRange(pending.start, pending.end, pending.direction)
+  }
+}
+
 function renderStageGroups(box, stages, byStage, empty, prefix = '') {
+  rememberGithubFocus(box)
   box.replaceChildren()
   for (const stage of stages) {
     const rows = byStage.get(stage) ?? []
@@ -1420,100 +1618,16 @@ function renderConnections(view) {
   const page = $('#connection-content')
   page.replaceChildren()
 
-  // 飞书 bot 管理块（唯一总 bot）：三态——已绑定（名片+连接+权限，二维码收起）/ 未绑定（预告+权限+扫码）/ 失效。
   const feishu = view.feishu ?? {}
   const fs = feishu.status ?? {}
-  const fSection = el('section', { class: 'setting-block' })
-  fSection.append(el('h3', {}, text('飞书 bot')))
-  if (feishu.enabled !== true) {
-    fSection.append(el('p', { class: 'status-line' }, text('入口关闭（profile 里 feishu.enabled=false）')))
-    page.append(fSection)
-  } else if (fs.transport === 'dsh-im') {
-    const state = fs.credentialState !== 'ok' ? '未找到来源' : fs.wsState === 'connected' ? '已连接' : '未连接'
-    fSection.append(el('p', { class: 'status-line' }, text('DSH 官方 IM · ' + state)))
-    if (fs.sourceId) fSection.append(el('p', { class: 'small' }, text('来源：' + fs.sourceId)))
-    if (fs.error) fSection.append(el('p', { role: 'alert', class: 'warn-text small' }, text(fs.error)))
-    fSection.append(el('p', { class: 'hint' }, text('绑定和凭据在 DSH 的机器人页面管理；须配置发送者白名单。聊天白名单为空时不限制聊天。')))
-    page.append(fSection)
-  } else {
-    const bound = fs.credentialState === 'ok' && fs.bot
-    const invalid = fs.credentialState === 'invalid'
-    // bot 名片：绑定后展示真实身份；未绑定预告将创建的身份
-    const card = el('div', { class: 'bot-card' + (bound ? '' : ' bot-card--ghost') })
-    card.append(el('div', { class: 'bot-name' }, text(fs.bot?.name ?? fs.preset?.name ?? 'DSH 中枢 Bot')))
-    card.append(el('div', { class: 'quiet small' }, text(fs.bot?.desc ?? fs.preset?.desc ?? '')))
-    if (bound) {
-      card.append(el('div', { class: 'quiet small' }, text('App ID：' + (fs.bot.appIdMasked ?? '—') + (fs.bot.boundAt ? ' · 绑定于 ' + String(fs.bot.boundAt).slice(0, 16).replace('T', ' ') : ''))))
-      // 连接阶段如实分档（connecting/reconnecting/connected/failed），不再一律压成「已/未建立」。
-      const wsPhase = fs.wsState === 'reconnecting' ? '正在重连'
-        : fs.wsState === 'connecting' ? '连接中'
-          : fs.wsState === 'connected' || fs.bot.connected ? '长连接已建立'
-            : '长连接未建立'
-      const wsOk = wsPhase === '长连接已建立'
-      card.append(el('div', { class: 'small ' + (wsOk ? 'ok-text' : 'warn-text') }, text('● ' + wsPhase)))
-    }
-    fSection.append(card)
-    if (invalid) {
-      const hint = fs.credentialReason === 'credentials-unavailable' ? '宿主凭据服务不可用，请检查 DSH 的凭据服务和存储状态。'
-        : fs.credentialReason === 'credentials-malformed' ? '凭据记录格式无效，请检查现有 Bot 的引用和绑定。' : '凭据失效，请检查现有 Bot 的凭据记录。'
-      fSection.append(el('p', { class: 'warn-text small' }, text(hint)))
-    }
-    const pending = fs.registration === 'pending'
-    const expired = fs.registration === 'expired'
-    const qrExpiry = fs.qr?.expireIn ? '二维码有效期 ' + Math.round(fs.qr.expireIn / 60) + ' 分钟，过期需重新生成。' : ''
-    // 已绑定时这两句都要说清「绑定未变更、现有 Bot 照常工作」，不能让更换流程看起来像现有 Bot 出了问题。
-    if (pending) fSection.append(el('p', { role: 'status', class: 'small' }, text(bound
-      ? '正在更换绑定：等待扫码授权，现有 Bot 继续工作、绑定未变更。' + qrExpiry
-      : '绑定请求已受理，等待授权和凭据保存。' + qrExpiry)))
-    if (expired) fSection.append(el('p', { role: 'status', class: 'warn-text small' }, text(bound
-      ? '这次更换的二维码已过期，绑定未变更；现有 Bot 照常工作，无需更换。'
-      : '二维码已过期，绑定未完成——现有绑定（如有）不受影响，需重新生成二维码。')))
-    if (fs.registration === 'failed') {
-      const detail = fs.registrationError ?? '未知原因'
-      const message = bound ? '更换绑定失败：' + detail + '。现有 Bot 可继续使用。' : '绑定失败：' + detail
-      fSection.append(el('p', { role: 'alert', class: 'warn-text small' }, text(message)))
-    }
-    // 事件订阅模式（status.eventMode）：manual=需在开发者后台手工设置一次才提示；configured 已自动设好，保持安静。
-    if (fs.eventMode === 'manual') {
-      fSection.append(el('p', { class: 'hint' }, text('长连接事件订阅需手工设置一次：open.feishu.cn/app → 应用 → 事件与回调 → 订阅方式 → 使用长连接接收事件/回调。')))
-    }
-    // 权限申明（明文）：绑定前告知将申请什么，绑定后展示已授权什么
-    const permTitle = bound ? '已申明权限' : '将申明的权限（扫码时一次确认）'
-    const permList = el('ul', { class: 'perm-list' })
-    for (const p of fs.permissions ?? []) permList.append(el('li', {}, el('code', {}, text(p.key)), text(' — ' + p.label)))
-    fSection.append(el('p', { class: 'small' }, text(permTitle)), permList)
-    // 二维码只在注册流 pending、且当前状态确实返回了二维码时出现——
-    // 过期的二维码不再展示（expired 只给提示与重新生成入口），保存的绑定与实时二维码始终分开。
-    if (pending && fs.qr && fs.qr.url) {
-      const qrBox = el('div', { class: 'qr-box' })
-      try {
-        const qr = qrcode(0, 'M'); qr.addData(fs.qr.url); qr.make()
-        const img = el('img', { class: 'qr-img', alt: '飞书授权二维码' })
-        img.src = qr.createDataURL(6, 8)
-        qrBox.append(img)
-      } catch { qrBox.append(text('二维码生成失败，请用下方链接')) }
-      fSection.append(qrBox)
-      fSection.append(el('p', { class: 'hint' }, text('用手机飞书 App「扫一扫」扫上方二维码（桌面浏览器打开授权页无效）。用户码 ' + String(fs.qr.url).match(/user_code=([^&]+)/)?.[1] + '，有效期 ' + Math.round((fs.qr.expireIn ?? 3600) / 60) + ' 分钟。')))
-      fSection.append(el('p', {}, el('a', { href: fs.qr.url, target: '_blank' }, text('（手机上点我直接打开）'))))
-    }
-    // 操作按钮：未绑定=开始扫码绑定；过期=重新生成二维码（显式重试）；等待中禁用避免重复发起；
-    // 已绑定=重新注册（覆盖凭据，需确认）——不暗示现有 Bot 需要更换，也绝不自动开始扫码。
-    const scanLabel = pending ? '等待扫码授权…'
-      : expired ? '重新生成二维码'
-        : bound ? '重新注册（覆盖现有凭据）'
-          : '开始扫码绑定'
-    const scanBtn = el('button', { class: 'btn' }, text(scanLabel))
-    scanBtn.disabled = pending
-    scanBtn.addEventListener('click', async () => {
-      if (bound && !confirm('重新注册会创建新应用并覆盖现有凭据，当前绑定即失效。继续？')) return
-      scanBtn.disabled = true
-      try { await api('feishu/register', { method: 'POST', body: {} }); setTimeout(() => void refresh().catch(showError), 2000) }
-      catch (error) { showError(error); scanBtn.disabled = false }
-    })
-    fSection.append(scanBtn)
-    fSection.append(el('p', { class: 'hint' }, text('授权边界在飞书侧：应用的可用范围与可见成员由飞书管理后台配置——能与 bot 说话的人即已授权。')))
-    page.append(fSection)
-  }
+  const fSection = el('section', { class: 'setting-block' }, el('h3', {}, text('DSH 官方 IM 飞书入口')))
+  const state = !feishu.enabled ? '已关闭' : fs.credentialState !== 'ok' ? '未找到来源'
+    : fs.wsState === 'connected' ? '已连接' : '未连接'
+  fSection.append(el('p', { class: 'status-line', role: 'status' }, text(state)))
+  if (fs.sourceId) fSection.append(el('p', { class: 'small' }, text('来源 ' + fs.sourceId)))
+  if (fs.error) fSection.append(el('p', { role: 'alert', class: 'warn-text small' }, text(fs.error)))
+  fSection.append(el('p', { class: 'hint' }, text('在 DSH 的 Bots 页面绑定飞书机器人并登记授权发送者。将该来源 ID 填入 Hub Bot 配置的 feishu.imSourceId。')))
+  page.append(fSection)
 
   const github = view.github ?? {}
   const gSection = el('section', { class: 'setting-block' }, el('h3', {}, text('GitHub')))
@@ -1528,7 +1642,7 @@ function renderConnections(view) {
     for (const f of followed) repoTable.append(el('tr', {}, el('td', {}, text(f.repo)), el('td', { class: 'quiet small' }, text(f.ownerId))))
     gSection.append(repoTable)
   } else {
-    gSection.append(el('p', { class: 'hint' }, text('暂无监听仓库——向总管说「为 <仓库> 建负责人」后自动开始监听其 origin。')))
+    gSection.append(el('p', { class: 'hint' }, text('暂无监听仓库。请在 DSH 的 Hub Bot 设置页选择工作区并绑定仓库。')))
   }
   const resolveErrors = Object.entries(github.resolveErrors ?? {})
   if (resolveErrors.length) gSection.append(el('p', { class: 'hint' }, text('解析失败：' + resolveErrors.map(([k, v]) => k + ' ' + v).join('；'))))
@@ -1591,6 +1705,8 @@ function showTokenGate(message) {
   boardKey = ownerKey = timerKey = intakeKey = recentKey = settingsKey = connectionKey = null
   ticketIndex.clear()
   openDetails.clear()
+  githubDrafts.clear()
+  pendingGithubFocus = null
   runQueryVersion += 1
   workspaceOwners = []
   if (!updateWorkspaceRoute(null)) renderWorkspacePicker()
@@ -1654,7 +1770,8 @@ async function refreshAfterAction() {
 }
 
 async function refreshPanel(requestToken) {
-  const [board, settings] = await Promise.allSettled([api('overview'), api('settings')])
+  const signal = AbortSignal.timeout(REFRESH_TIMEOUT_MS)
+  const [board, settings] = await Promise.allSettled([api('overview', { signal }), api('settings', { signal })])
   if (!token || requestToken !== token) throw new Error('unauthorized')
   if (board.status === 'fulfilled') {
     renderBoard(board.value)
@@ -1682,7 +1799,8 @@ async function refreshPanel(requestToken) {
   }
   const error = board.status === 'rejected' ? board.reason : settings.status === 'rejected' ? settings.reason : null
   if (error) {
-    renderLoadState((loaded ? '刷新失败，页面保留上次数据：' : '加载失败：') + error.message, true)
+    const message = error.name === 'TimeoutError' ? '连接超时，请重试。' : error.message
+    renderLoadState((loaded ? '刷新失败，页面保留上次数据：' : '加载失败：') + message, true)
     throw error
   }
   renderLoadState()
@@ -1705,7 +1823,9 @@ $('#token-form').addEventListener('submit', event => {
   boot()
 })
 $('#retry-load').addEventListener('click', () => void refresh().catch(() => {}))
-window.addEventListener('hashchange', () => updatePage(true))
+window.addEventListener('hashchange', () => { pendingGithubFocus = null; updatePage(true) })
+document.addEventListener('pointerdown', () => { pendingGithubFocus = null }, true)
+document.addEventListener('keydown', () => { pendingGithubFocus = null }, true)
 $('#board').addEventListener('click', event => {
   const link = event.target.closest('a[href^="#ticket-"]')
   if (link && location.hash === link.hash && focusedTicket) revealTicket(focusedTicket, true)

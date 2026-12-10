@@ -314,12 +314,12 @@ export class OwnerSwitch {
       }
       if (!row.initializedAt) {
         phase = 'prompt'
-        this.#requireOldBinding(row)
+        const owner = this.#requireOldBinding(row)
         this.#requireFreshSession(row.newSessionId)
         const text = row.summarySnapshot
           ? [row.initializationText, DISCUSSION_CONTEXT, JSON.stringify(row.summarySnapshot)].join('\n\n')
           : row.initializationText
-        const accepted = await this.sessions.prompt({ sessionId: row.newSessionId, requestId: row.initializationRequestId, text })
+        const accepted = await this.sessions.prompt({ owner, sessionId: row.newSessionId, requestId: row.initializationRequestId, text })
         if (accepted?.accepted !== true) throw new Error('The host did not accept the owner facts.')
         const initialized = this.#transition(row, {
           initializedAt: this.now(), initializationText: undefined, summarySnapshot: undefined,
@@ -328,6 +328,10 @@ export class OwnerSwitch {
         row = initialized
       }
       phase = 'commit'
+      const owner = this.#requireOldBinding(row)
+      if (owner.kind === 'workspace' && this.sessions.prepareForCommit
+        && !await this.sessions.prepareForCommit({ owner, sessionId: row.newSessionId, requestId: row.initializationRequestId })) return
+      if (!this.#same(row)) return
       await this.withAdmission(row.ownerId, async () => {
         const oldStatus = await this.#oldStatus(row)
         if (oldStatus === undefined) return
@@ -350,6 +354,7 @@ export class OwnerSwitch {
       })
     } catch (error) {
       if (error instanceof ProgressWriteError) throw error
+      if (error?.ownerInitializationPending) return
       this.#fail(row, 'failed', 'owner-switch-preparation-failed', PREPARATION_FAILURE[phase], error)
     }
   }

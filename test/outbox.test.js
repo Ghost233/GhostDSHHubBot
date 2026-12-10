@@ -68,6 +68,30 @@ test('a deliverer may postpone a row without burning an attempt (wake coalescing
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('a late delivery error cannot revive a row that another handler already settled', async () => {
+  const { store, getClock, cleanup } = fixture()
+  let resume, started
+  const waiting = new Promise(resolve => { resume = resolve })
+  const entered = new Promise(resolve => { started = resolve })
+  const runner = new OutboxRunner({ store, now: getClock, deliver: async () => {
+    started()
+    await waiting
+    throw new Error('late delivery error')
+  } })
+  try {
+    const row = runner.enqueue({ ticketId: 'tsk-1', kind: 'inject', to: 'session-x', body: 'work', requestId: 'req-1' })
+    const tick = runner.tick()
+    await entered
+    const current = JSON.parse(store.db.prepare('SELECT value FROM outbox WHERE id = ?').get(row.id).value)
+    store.db.prepare('UPDATE outbox SET value = ? WHERE id = ?').run(JSON.stringify({ ...current, state: 'sent' }), row.id)
+    resume()
+    await tick
+    const settled = JSON.parse(store.db.prepare('SELECT value FROM outbox WHERE id = ?').get(row.id).value)
+    assert.equal(settled.state, 'sent')
+    assert.equal(settled.attempts, 0)
+  } finally { resume(); cleanup() }
+})
+
 test('success marks the row sent; retries reuse the stable requestId', async () => {
   const { store, runner, calls, setClock, getClock, cleanup } = fixture({ plan: (row, attempt) => attempt >= 2 })
   try {

@@ -15,7 +15,7 @@ import { OwnerRegistry } from '../src/registry.js'
 import { Router, RouterError, RECOVERY_NOTE } from '../src/router.js'
 import { DeferredRegistry } from '../src/deferred.js'
 import { OwnerSwitch } from '../src/owner-switch.js'
-import { FeishuSource } from '../src/feishu.js'
+import { acceptFeishuReceipt } from './feishu-receipt-fixture.mjs'
 import { TimerService } from '../src/timers.js'
 import { discardOutboxRows, deliverRecordedReplies } from '../src/outbox.js'
 import { NotificationThrottle } from '../src/notifications.js'
@@ -170,11 +170,7 @@ test('a timely Feishu answer survives preparation failure and a late competing c
   const { router, owner, ownerSession, ownerSwitch, prompts, store, advance } = env
   let preparing
   try {
-    const feishu = new FeishuSource({ store, router, now: router.now })
-    const receive = (id, text) => feishu.handleEvent({
-      message: { message_id: id, chat_id: 'fixture-chat', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }) },
-      sender: { sender_type: 'user', sender_id: { open_id: 'fixture-user' } },
-    })
+    const receive = (id, text) => acceptFeishuReceipt(router, id, text)
     const original = await receive('question-origin', 'Start work in the fixture.')
     const { ticketId } = await router.routeToOwner({ ownerId: owner.id, triggerRef: original.triggerId, message: 'Start fixture work.' })
     const { requestId, expiresAt } = router.openQuestion({ ticketId, question: 'Which fixture?' }).deferred
@@ -1208,21 +1204,286 @@ test('restart recovery: markRestart auto-resumes working tickets oldest-first wi
   } finally { cleanup() }
 })
 
-test('redelivery after a crash prepends the recovery note to the STORED body (双轴审查 P2: idle-at-crash gap)', async () => {
+test('a completed owner turn resumes from recorded state without replaying the original instruction', async t => {
+  for (const legacyBody of [false, true]) {
+    await t.test(legacyBody ? 'a recovery row saved by the old version' : 'a newly created recovery row', async () => {
+      const { router, registry, store, calls, cleanup } = fixture()
+      try {
+        const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+        const original = await router.routeToOwner({ ownerId: owner.id, message: 'FIXTURE_DO_NOT_REPLAY_ORIGINAL' })
+        router.sessions.lastManagedPromptEnd = async () => ({ status: 'completed', requestId: original.requestId, endSeq: 3 })
+        if (legacyBody) {
+          const tick = router.runner.tick.bind(router.runner)
+          router.runner.tick = async () => {}
+          await router.markRestart()
+          router.runner.tick = tick
+          const row = router.listOutbox().find(item => item.ticketId === original.ticketId && item.requestId?.startsWith('hub-bot-resume-'))
+          store.db.prepare('UPDATE outbox SET value = ? WHERE id = ?').run(JSON.stringify({ ...row,
+            body: '[hub-bot 恢复 ' + original.ticketId + '] 原始任务：FIXTURE_DO_NOT_REPLAY_ORIGINAL' }), row.id)
+          await router.tick()
+        } else await router.markRestart()
+        const inputs = calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']'))
+        assert.equal(inputs.length, 1)
+        assert.equal(inputs[0].text.includes('FIXTURE_DO_NOT_REPLAY_ORIGINAL'), false)
+        assert.match(inputs[0].text, /已受理|待核实/)
+        assert.equal(router.getTicket(original.ticketId).stage, 'working')
+      } finally { cleanup() }
+    })
+  }
+})
+
+test('a completed background turn resumes without replaying its original instruction', async () => {
+  const { router, registry, calls, cleanup } = fixture()
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    registry.bindSession(owner.id, 'owner-background-resume')
+    const original = await router.routeBackground({ ownerId: owner.id, triggerRef: 'timer:resume:1',
+      message: 'FIXTURE_DO_NOT_REPLAY_BACKGROUND', authorization: { actor: 'user', source: 'timer', at: router.now() },
+      source: { kind: 'timer', timerId: 'resume', occurrenceId: '1' } })
+    router.sessions.lastManagedPromptEnd = async () => ({ status: 'completed', requestId: original.requestId, endSeq: 3 })
+    await router.markRestart()
+    const inputs = calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']'))
+    assert.equal(inputs.length, 1)
+    assert.equal(inputs[0].text.includes('FIXTURE_DO_NOT_REPLAY_BACKGROUND'), false)
+    assert.match(inputs[0].text, /已受理|待核实/)
+  } finally { cleanup() }
+})
+
+test('restart does not replay a stopped, interrupted, or unverified original native turn', async t => {
+  for (const outcome of ['stopped', 'interrupted', 'unknown', 'wrong-request', 'missing-sequence']) {
+    await t.test(outcome, async () => {
+      const { router, registry, calls, cleanup } = fixture()
+      try {
+        const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+        const other = registry.create({ kind: 'repo', workspace: 'Other', cwd: '/other' })
+        const original = await router.routeToOwner({ ownerId: owner.id, message: 'Original fixture work.' })
+        const independent = await router.routeToOwner({ ownerId: other.id, message: 'Independent fixture work.' })
+        const checks = []
+        router.sessions.lastManagedPromptEnd = async request => {
+          checks.push(request)
+          if (request.sessionId !== original.sessionId) return { status: 'completed', requestId: independent.requestId, endSeq: 3 }
+          if (outcome === 'unknown') return undefined
+          if (outcome === 'wrong-request') return { status: 'completed', requestId: 'other-request', endSeq: 3 }
+          if (outcome === 'missing-sequence') return { status: 'completed', requestId: original.requestId }
+          return { status: outcome, requestId: original.requestId, endSeq: 3 }
+        }
+        await router.markRestart()
+        const originalRecoveries = calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']'))
+        assert.deepEqual(originalRecoveries, [], 'the original instruction must not enter another model turn')
+        assert.equal(calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + independent.ticketId + ']')).length, 1)
+        assert.ok(checks.some(input => input.sessionId === original.sessionId && input.requestIds.includes(original.requestId)))
+        assert.equal(router.getTicket(original.ticketId).stage, 'blocked')
+        assert.match(router.getTicket(original.ticketId).escalated.reason, outcome === 'stopped' ? /停止/ : /核实/)
+        await router.markRestart()
+        assert.deepEqual(calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']')), [])
+        await router.routeToOwner({ ownerId: owner.id, ticketId: original.ticketId, message: 'I checked the original turn; continue.' })
+        assert.equal(router.getTicket(original.ticketId).stage, 'working')
+        assert.equal(calls.prompt.filter(input => input.text.includes('I checked the original turn; continue.')).length, 1)
+      } finally { cleanup() }
+    })
+  }
+})
+
+test('restart wakes a host-accepted but unstarted original input without creating a new instruction', async () => {
+  const { router, registry, calls, cleanup } = fixture()
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    const original = await router.routeToOwner({ ownerId: owner.id, message: 'Accepted but not started.' })
+    const recoveries = []
+    router.sessions.lastManagedPromptEnd = async () => undefined
+    router.sessions.recoverQueuedPrompt = async request => {
+      recoveries.push({ sessionId: request.sessionId, requestId: request.requestId })
+      assert.equal(request.isCurrent(), true)
+      return 'woken'
+    }
+    await router.markRestart()
+    assert.deepEqual(recoveries, [{ sessionId: original.sessionId, requestId: original.requestId }])
+    assert.equal(calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']')).length, 0)
+    assert.equal(router.getTicket(original.ticketId).stage, 'working')
+    assert.ok(router.listOutbox().some(row => row.ticketId === original.ticketId && row.skipReason === 'original-prompt-recovered'))
+  } finally { cleanup() }
+})
+
+test('plugin reload leaves the still-running original native turn and its ticket intact', async () => {
+  const { router, registry, calls, cleanup } = fixture()
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    const original = await router.routeToOwner({ ownerId: owner.id, message: 'Keep running.' })
+    router.sessions.lastManagedPromptEnd = async () => undefined
+    router.sessions.recoverQueuedPrompt = async () => 'started'
+    router.sessions.hasActiveBackgroundWork = async request => {
+      assert.deepEqual(request, { sessionId: original.sessionId, requestIds: [original.requestId], activeTurnOnly: true })
+      return true
+    }
+    router.sessions.cancel = async () => assert.fail('reload must not stop the running turn')
+    await router.markRestart()
+    assert.equal(router.getTicket(original.ticketId).stage, 'working')
+    assert.equal(calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']')).length, 0)
+    assert.ok(router.listOutbox().some(row => row.ticketId === original.ticketId && row.skipReason === 'original-prompt-active'))
+  } finally { cleanup() }
+})
+
+test('a new explicit task input supersedes a restart outcome check in flight', async () => {
+  const { router, registry, calls, cleanup } = fixture()
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let recovering
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    const original = await router.routeToOwner({ ownerId: owner.id, message: 'Original fixture.' })
+    router.sessions.lastManagedPromptEnd = async () => { entered.resolve(); return release.promise }
+    recovering = router.markRestart()
+    await entered.promise
+    await router.routeToOwner({ ownerId: owner.id, ticketId: original.ticketId, message: 'Explicitly continue this task.' })
+    release.resolve({ status: 'completed', requestId: original.requestId, endSeq: 3 })
+    await recovering
+    await router.tick()
+    assert.equal(calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + original.ticketId + ']')).length, 0)
+    assert.equal(calls.prompt.filter(input => input.text.includes('Explicitly continue this task.')).length, 1)
+  } finally { release.resolve(); await recovering; cleanup() }
+})
+
+test('a stopped background worker stays stopped while another worker can recover', async () => {
+  const { router, registry, calls, cleanup } = fixture()
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    registry.bindSession(owner.id, 'owner-background-stop')
+    const make = n => router.routeBackground({ ownerId: owner.id, triggerRef: 'timer:fixture:' + n,
+      message: 'Timer fixture ' + n, authorization: { actor: 'user', source: 'timer', at: router.now() },
+      source: { kind: 'timer', timerId: 'fixture-' + n, occurrenceId: '1' } })
+    const first = await make(1), second = await make(2)
+    const a = router.getTicket(first.ticketId).workerSession.sessionId
+    const b = router.getTicket(second.ticketId).workerSession.sessionId
+    router.sessions.lastManagedPromptEnd = async ({ sessionId }) =>
+      sessionId === a ? { status: 'stopped', requestId: first.requestId, endSeq: 3 } : { status: 'completed', requestId: second.requestId, endSeq: 3 }
+    await router.markRestart()
+    await router.tick()
+    assert.equal(router.getTicket(first.ticketId).stage, 'blocked')
+    assert.equal(router.getTicket(first.ticketId).workerSession.sessionId, a)
+    assert.equal(calls.prompt.filter(input => input.sessionId === a && input.text.includes('[hub-bot 恢复 ' + first.ticketId + ']')).length, 0)
+    assert.equal(calls.prompt.filter(input => input.sessionId === b && input.text.includes('[hub-bot 恢复 ' + second.ticketId + ']')).length, 1)
+  } finally { cleanup() }
+})
+
+test('an uncertain owner turn does not stop or block its separately assigned worker', async () => {
+  const { router, registry, calls, cleanup } = fixture()
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    const work = await router.routeToOwner({ ownerId: owner.id, message: 'Coordinate separate work.' })
+    router.tasks.bindWorkerSession(work.ticketId, { sessionId: 'separate-worker', cwd: '/w' })
+    router.sessions.lastManagedPromptEnd = async () => ({ status: 'stopped', requestId: work.requestId, endSeq: 3 })
+    router.sessions.cancel = async () => assert.fail('the separate worker must not be stopped')
+    await router.markRestart()
+    assert.equal(router.getTicket(work.ticketId).stage, 'working')
+    assert.equal(router.getTicket(work.ticketId).workerSession.sessionId, 'separate-worker')
+    assert.equal(calls.prompt.filter(input => input.text.includes('[hub-bot 恢复 ' + work.ticketId + ']')).length, 0)
+    assert.ok(router.listOutbox().some(row => row.kind === 'system-problem' && row.ticketId === work.ticketId && /停止/.test(row.body)))
+  } finally { cleanup() }
+})
+
+test('restart wakes an already admitted legacy owner prompt in its original session', async () => {
+  const env = handoffFixture()
+  const { router, owner, ownerSession, sessions, prompts, store, advance } = env
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const prompt = sessions.prompt
+  let routing
+  try {
+    sessions.prompt = async request => {
+      const accepted = await prompt(request)
+      entered.resolve(request)
+      await release.promise
+      return accepted
+    }
+    routing = router.routeToOwner({ ownerId: owner.id, message: 'Recover this original fixture.' }).catch(() => {})
+    const accepted = await entered.promise
+    const pending = router.listOutbox().find(row => row.requestId === accepted.requestId)
+    assert.equal(pending.state, 'queued')
+    store.close()
+    sessions.prompt = prompt
+    const resumed = []
+    sessions.recoverQueuedPrompt = async request => {
+      resumed.push({ sessionId: request.sessionId, requestId: request.requestId })
+      assert.equal(request.isCurrent(), true)
+      return resumed.length === 1 ? 'woken' : 'started'
+    }
+    const restarted = env.open()
+    await restarted.router.markRestart()
+    await restarted.router.tick()
+    assert.equal(restarted.router.listOutbox().find(row => row.id === pending.id).state, 'queued')
+    assert.match(restarted.router.listOutbox().find(row => row.id === pending.id).lastError, /已唤醒.*等待/)
+    advance(5001)
+    await restarted.router.tick()
+    assert.deepEqual(resumed, [1, 2].map(() => ({ sessionId: ownerSession, requestId: accepted.requestId })))
+    assert.equal(prompts.filter(input => input.requestId === accepted.requestId).length, 1)
+    assert.equal(restarted.router.listOutbox().find(row => row.id === pending.id).state, 'sent')
+    assert.equal(restarted.router.listOutbox().find(row => row.id === pending.id).lastError, null)
+    assert.equal(restarted.router.getTicket(pending.ticketId).recoveryPending, true, 'an existing admission did not carry a newly added recovery note')
+  } finally {
+    release.resolve()
+    await routing
+    env.cleanup()
+  }
+})
+
+test('uncertain legacy recovery stays queued without replay or a changed owner target', async t => {
+  for (const mode of ['receipt unavailable', 'queue unavailable', 'binding changed', 'confirmation requested']) {
+    await t.test(mode, async () => {
+      const env = handoffFixture()
+      const { router, owner, sessions, prompts, store } = env
+      const entered = Promise.withResolvers(), release = Promise.withResolvers()
+      const prompt = sessions.prompt
+      let routing
+      try {
+        sessions.prompt = async request => {
+          const accepted = await prompt(request)
+          entered.resolve(request)
+          await release.promise
+          return accepted
+        }
+        routing = router.routeToOwner({ ownerId: owner.id, message: 'Keep the original fixture.' }).catch(() => {})
+        const accepted = await entered.promise
+        const pending = router.listOutbox().find(row => row.requestId === accepted.requestId)
+        store.close()
+        let attempts = 0, recoveryCalls = 0, restarted
+        sessions.prompt = async request => { attempts++; return prompt(request) }
+        sessions.hasPromptReceipt = async () => {
+          if (mode === 'binding changed') restarted.registry.bindSession(owner.id, 'different-owner-session')
+          if (mode === 'confirmation requested') restarted.router.tasks.askConfirm({ ticketId: pending.ticketId, question: 'Pause for confirmation.' })
+          return mode === 'receipt unavailable' ? undefined : true
+        }
+        sessions.recoverQueuedPrompt = async () => { recoveryCalls++; return 'unavailable' }
+        restarted = env.open()
+        await restarted.router.markRestart()
+        await restarted.router.tick()
+        assert.equal(attempts, 0)
+        assert.equal(prompts.filter(input => input.requestId === accepted.requestId).length, 1)
+        const row = restarted.router.listOutbox().find(item => item.id === pending.id)
+        assert.equal(row.state, 'queued')
+        assert.match(row.lastError, /待核实.*未自动重发/)
+        assert.equal(recoveryCalls, mode === 'queue unavailable' ? 1 : 0)
+      } finally {
+        release.resolve()
+        await routing
+        env.cleanup()
+      }
+    })
+  }
+})
+
+test('restart delivers a pending original input without starting a second recovery turn', async () => {
   const { router, registry, calls, cleanup } = fixture()
   try {
     const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
     const t = await router.routeToOwner({ ownerId: owner.id, message: '干活' })
     // a row stored BEFORE the crash (its body carries no note) is what the fresh runner resumes first
     router.runner.enqueue({ ticketId: t.ticketId, kind: 'inject', to: 'session:' + t.sessionId, sessionId: t.sessionId, body: '[hub-bot 追问 ' + t.ticketId + '] 旧正文', requestId: 'r-old' })
-    await router.markRestart() // crash + restart: working ticket becomes recoveryPending + auto-resume row queues behind
+    await router.markRestart() // The original pending input is the only work to deliver.
     await router.tick()
     const redelivered = calls.prompt.find(p => p.text.includes('旧正文'))
     assert.ok(redelivered.text.startsWith(RECOVERY_NOTE), 'the redelivered stored body heads the recovery note')
-    assert.equal(router.getTicket(t.ticketId).recoveryPending, undefined, 'carried exactly once across both rows')
+    assert.equal(router.getTicket(t.ticketId).recoveryPending, undefined, 'the stored input carried the recovery note')
     const autoResume = calls.prompt.find(p => p.text.includes('[hub-bot 恢复 ' + t.ticketId + ']'))
-    assert.ok(autoResume, 'working 票的自动恢复注入也到达')
-    assert.ok(!autoResume.text.includes(RECOVERY_NOTE), 'note carried exactly once (by the older row)')
+    assert.equal(autoResume, undefined, 'do not repeat the earlier instruction while a saved input is pending')
   } finally { cleanup() }
 })
 
@@ -1450,9 +1711,33 @@ test('restart auto-resume respects execution slots: the overflow demotes to queu
     await router.tick()
     assert.equal(router.getTicket(b.ticketId).stage, 'working', '槽空后 B 自动提升')
     const bPrompts = calls.prompt.filter(p => p.text.includes(b.ticketId))
-    assert.ok(bPrompts.some(p => p.text.includes('[hub-bot 恢复 ' + b.ticketId + ']')), 'B 的恢复注入送达')
+    assert.ok(!bPrompts.some(p => p.text.includes('[hub-bot 恢复 ' + b.ticketId + ']')), '已有待投递输入时不重复恢复原任务')
     assert.ok(bPrompts.some(p => p.text.startsWith(RECOVERY_NOTE)), 'B 的恢复注记随释放投递（由该票最旧的存行携带，恰好一次）')
     assert.equal(router.getTicket(b.ticketId).recoveryPending, undefined)
+  } finally { cleanup() }
+})
+
+test('restart holds a previously queued input when the owner has no remaining slot', async () => {
+  const { router, registry, calls, cleanup } = fixture({ config: { concurrency: { slotsPerOwner: 1 } } })
+  try {
+    const owner = registry.create({ kind: 'repo', workspace: 'W', cwd: '/w' })
+    const first = await router.routeToOwner({ ownerId: owner.id, message: 'First fixture.' })
+    const second = await router.routeToOwner({ ownerId: owner.id, message: 'Second fixture.' })
+    router.tasks.promote(second.ticketId)
+    router.runner.releaseHeld({ ticketId: second.ticketId })
+    const pending = () => router.listOutbox().find(row => row.ticketId === second.ticketId && row.kind === 'inject')
+    assert.equal(pending().state, 'queued')
+    await router.markRestart()
+    assert.equal(router.getTicket(second.ticketId).stage, 'queued')
+    assert.equal(pending().state, 'held')
+    assert.equal(calls.prompt.filter(input => input.text.includes(second.ticketId)).length, 0)
+    router.tasks.report({ ticketId: first.ticketId, summary: 'Finished first fixture.' })
+    await router.routeToOwner({ ownerId: owner.id, ticketId: first.ticketId, message: 'accept', resolution: 'accept' })
+    await router.tick()
+    assert.equal(router.getTicket(second.ticketId).stage, 'working')
+    const inputs = calls.prompt.filter(input => input.text.includes(second.ticketId))
+    assert.equal(inputs.length, 1)
+    assert.ok(inputs[0].text.includes('Second fixture.'))
   } finally { cleanup() }
 })
 

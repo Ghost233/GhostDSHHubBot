@@ -17,13 +17,14 @@
  * own configuration, never rewritten by the plugin (spec #65).
  */
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { getHub } from './hub.js'
 import { ownerPersona, PERSONA_PREFIX_SECTION, PERSONA_PREFIX_ORDER } from './persona.js'
 import { TaskError, translateTaskError, isCrossRepoTask, STAGE_TEXT } from './tasks.js'
 import { isWithinCwd, isWithinOwner } from './paths.js'
 import { recordReportFact } from './reporting.js'
 import { insertOutbox, markWorkerPromptAccepted, markUncertainWorkerPrompt } from './outbox.js'
-import { currentInput, directNativeInput, readTurnInputs } from './router-tools.js'
+import { currentInput, directNativeInput, nativeTopicWork, readTurnInputs } from './router-tools.js'
 import { buildForkAction, forkConfirmText } from './fork.js'
 import { DANGEROUS_INJECT_ACTION, DEFAULT_DANGEROUS_PATTERNS, findDangerousPattern, dangerousConfirmText } from './security.js'
 
@@ -35,7 +36,7 @@ export const inject = ['tools', 'systemPrompt', 'sessionController', 'sessionPer
 /** The installed hub, or a model-readable failure when the root plugin is absent from the composition. */
 function hub(ctx) {
   const found = ctx.reflect.get('hubBot', false) ?? getHub()
-  if (!found) throw new Error('hub-bot root plugin is not running in this profile — the owner tools need its store and Sessions port')
+  if (!found || found.store?.closed) throw new Error('hub-bot root plugin is not running in this profile — the owner tools need its store and Sessions port')
   return found
 }
 
@@ -106,7 +107,7 @@ async function resolveWorkerTarget(ctx, api, owner, sessionId, tool, signal) {
   const item = (listed.items ?? []).find(session => session.sessionId === sessionId)
   if (item?.cwd === undefined) throw new Error('unknown session "' + sessionId + '" in the controller inventory')
   const cwd = norm(item.cwd)
-  if (!isWithinOwner(owner, cwd)) {
+  if (!isWithinOwner(owner, cwd) && (tool !== 'read_session' || !isTopicExecutionWorker(api, owner, { sessionId, cwd }))) {
     throw new Error('session ' + sessionId + ' (cwd ' + cwd + ') is outside this owner’s subtree ' + owner.cwd)
   }
   if (await isOwnerSession(ctx, api, item, signal)) refuseOwnerTarget(sessionId, tool)
@@ -139,6 +140,27 @@ function sameCwd(a, b) {
   return isWithinCwd(a, b) && isWithinCwd(b, a)
 }
 
+function isTopicExecutionWorker(api, owner, { sessionId, cwd }) {
+  const row = api.store.db.prepare(`SELECT json_extract(o.value, '$.cwd') AS cwd,
+    json_extract(t.value, '$.targetSession') AS targetSession, json_extract(t.value, '$.workspaceId') AS workspaceId FROM outbox o
+    JOIN ticket t ON t.id = json_extract(o.value, '$.ticketId')
+    WHERE json_extract(o.value, '$.kind') = 'topic-execution' AND json_extract(o.value, '$.sessionId') = ?
+      AND json_extract(o.value, '$.admissionState') IN ('admitting', 'sent')
+      AND json_extract(t.value, '$.owner') = ? LIMIT 1`)
+    .get(sessionId, owner.id)
+  if (!row) return false
+  const live = api.registry.findByCurrentSession(owner.sessionId)
+  if (live?.id !== owner.id || row.workspaceId !== live.workspaceId
+    || (row.targetSession !== live.sessionId && !live.previousSessionIds?.includes(row.targetSession))) return false
+  try {
+    return realpathSync(cwd) === row.cwd && live.repositories.some(repo => {
+      try { return realpathSync(repo.cwd) === row.cwd } catch { return false }
+    })
+  } catch {
+    return false
+  }
+}
+
 /** Use assignments for historical reads. Execution requires a current binding or a standalone L2 creation. */
 function managedWorker(api, owner, { sessionId, cwd }) {
   const created = api.store.get(CREATED_WORKER_KEY + sessionId)
@@ -157,7 +179,9 @@ function managedWorker(api, owner, { sessionId, cwd }) {
   const authorized = tickets.filter(ticket => ticket.authorization)
   const current = authorized.filter(ticket => matches(ticket.workerSession))
   const active = current.filter(ticket => !TERMINAL_TICKET_STAGES.has(ticket.stage))
-  if (!registered && current.length === 0 && !authorized.some(ticket => ticket.assignments?.some(matches))) return undefined
+  if (!registered && current.length === 0 && !authorized.some(ticket => ticket.assignments?.some(matches))) {
+    return isTopicExecutionWorker(api, owner, { sessionId, cwd }) ? { active: [], readOnly: true } : undefined
+  }
   return { active, readOnly: active.length === 0 && !(registered && tickets.length === 0) }
 }
 
@@ -239,7 +263,7 @@ function transcriptSeqs(page) {
 }
 
 export function apply(ctx) {
-  const api = hub(ctx)
+  const api = new Proxy(hub(ctx), { get: (_previous, key) => hub(ctx)[key] })
   ctx.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: PERSONA_PREFIX_ORDER, text: ownerPersona() })
   ctx.on?.('tools/pre-execute', async (exec, next) => {
     const sessionId = exec.agent?.id
@@ -250,7 +274,7 @@ export function apply(ctx) {
     const followup = inputs.map(({ source }) => api.router.workspaceFeishuFollowupInput({ sessionId, requestId: source.rpcId })).find(Boolean)
     if (followup) return configured && owner.id === followup.ownerId && exec.name === 'submit_feishu_followup'
       && exec.parent === undefined && exec.environment === undefined ? next()
-      : { kind: 'deny', reason: '本轮飞书补充只允许整理已核验的原分工回复。' }
+      : { kind: 'deny', reason: '本轮飞书补充只允许整理已核验的原事项回复。' }
     const intake = inputs.map(({ source }) => api.router.workspaceFeishuInput({ sessionId, requestId: source.rpcId })).find(Boolean)
     if (intake && (!configured || owner.id !== intake.ownerId || exec.name !== 'start_local_analysis')) {
       return { kind: 'deny', reason: '本轮飞书交办只授权 start_local_analysis。其他动作请从原生 DSH 会话明确交办。' }
@@ -260,7 +284,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'submit_feishu_followup',
-    description: '整理当前已核验飞书补充，提交简短摘要。目标取自已核验引用，无法由正文或工具参数指定。摘要和原文仅在原分工会话排队。',
+    description: '整理当前已核验飞书补充，提交简短摘要。目标来自已绑定分析话题或已核验的分工，无法由正文或工具参数指定。摘要和原文仅在原会话排队。',
     parameters: { type: 'object', additionalProperties: false, required: ['triggerRef', 'summary'],
       properties: { triggerRef: { type: 'string' }, summary: { type: 'string', maxLength: 1000 } } },
     output: {
@@ -323,7 +347,8 @@ export function apply(ctx) {
       requireCurrentBinding(api, owner)
       const listed = await ctx.sessionController.list({}, signal)
       requireCurrentBinding(api, owner)
-      const visible = (listed.items ?? []).filter(item => isWithinOwner(owner, norm(item.cwd)))
+      const visible = (listed.items ?? []).filter(({ sessionId, cwd }) =>
+        isWithinOwner(owner, norm(cwd)) || isTopicExecutionWorker(api, owner, { sessionId, cwd }))
       const matching = args.query ? await ctx.sessionController.search({ query: args.query }, signal) : null
       requireCurrentBinding(api, owner)
       const byId = new Map(visible.map(item => [item.sessionId, item]))
@@ -489,7 +514,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'start_topic_analysis',
-    description: '当前原生 DSH 用户交办一个已确认类型的事项时调用。按 list_topic_types 的稳定键派发，每次交办独立记录并回原处。',
+    description: '当前原生 DSH 用户交办已确认类型的事项时调用。用户明确要求修改或测试并点名一个已登记 owner/repo 时，按原话分配独立原生执行会话。分析交办走共享专题。',
     parameters: { type: 'object', additionalProperties: false, required: ['typeKey', 'title', 'assignment'],
       properties: {
         typeKey: { type: 'string', description: '已确认的稳定问题类型键' },
@@ -503,10 +528,18 @@ export function apply(ctx) {
     },
     async execute({ typeKey, title, assignment }, exec) {
       const owner = await callerOwner(ctx, api, exec)
-      const { rpcId } = await currentInput(api, exec, { ownerId: owner.id, directOnly: true })
+      const { source: { rpcId }, content } = directNativeInput(await readTurnInputs(exec, { includeContent: true }))
+      const text = content?.length === 1 && content[0]?.type === 'text' && content[0].text?.trim()
+      const execution = text && /^(?:请)?执行专题[ \t]+([^\s]+)[ \t]+([\w.-]+\/[\w.-]+)[ \t]*[：:]([\s\S]+)$/u.exec(text)
+      if (text && /^(?:请)?执行专题(?:\s|$)/u.test(text)
+        && (!execution || execution[1] !== typeKey || !execution[3].trim())) {
+        throw new Error('请核对原生指令「执行专题 类型键 owner/repo：本地任务」。')
+      }
+      const explicitWork = execution ? { repository: execution[2], assignment: execution[3].trim() } : nativeTopicWork(text)
       requireCurrentBinding(api, owner)
       const triggerId = 'native-topic-analysis-' + createHash('sha256').update(owner.sessionId + '\0' + rpcId).digest('hex')
-      return api.router.startTopicAnalysis({ ownerId: owner.id, originSessionId: owner.sessionId, triggerId, rpcId, typeKey, title, assignment })
+      return api.router.startTopicAnalysis({ ownerId: owner.id, originSessionId: owner.sessionId, triggerId, rpcId, typeKey, title,
+        assignment: explicitWork?.assignment ?? assignment, ...(explicitWork && { executionRepository: explicitWork.repository }) })
     },
   })
 
@@ -559,9 +592,13 @@ export function apply(ctx) {
     },
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['ticketId', 'triggerRef'],
-        properties: { ticketId: { type: 'string' }, triggerRef: { type: 'string' }, typeKey: { type: 'string' } } },
+        properties: { ticketId: { type: 'string' }, triggerRef: { type: 'string' }, typeKey: { type: 'string' },
+          missingSummaries: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['ticketId', 'round', 'decision'],
+            properties: { ticketId: { type: 'string' }, round: { type: 'integer' }, decision: { type: 'string' } } } } } },
       render: (_args, value) => [{ type: 'text', text: '父工单 ' + value.ticketId + ' 已关联飞书回报话题 ' + value.triggerRef
-        + (value.typeKey ? '，已登记专题入口 ' + value.typeKey : '') }],
+        + (value.typeKey ? '，已登记专题入口 ' + value.typeKey : '')
+        + (value.missingSummaries?.length ? '\n以下裁决需补公开摘要。可在原生主会话输入对应指令。\n'
+          + value.missingSummaries.map(row => '补充飞书摘要 ' + row.ticketId + ' ' + row.round + ' ' + row.decision).join('\n') : '') }],
     },
     async execute({ ticketId, triggerRef, typeKey }, exec) {
       const owner = await callerOwner(ctx, api, exec)
@@ -603,26 +640,67 @@ export function apply(ctx) {
   })
 
   ctx.tools.register({
+    name: 'review_workspace_result',
+    description: '读取原工作区工单和执行证据后验收。只接受原 L2 的当前待验收通知或原生用户输入「验收 工单编号」。reason 留在 DSH。飞书原话题需要单独的公开 feishuSummary。已有 GitHub 主目标且有核验过的公开结论和证据标识时，可一并提供两项公开字段。仅按主目标仓库的既有授权发布或保存草稿。公开字段省略原始日志、私密内容和内部路径。',
+    parameters: { type: 'object', additionalProperties: false, required: ['ticketId', 'round', 'reason'],
+      properties: { ticketId: { type: 'string' }, round: { type: 'integer', minimum: 1 },
+        reason: { type: 'string', maxLength: 2000 }, feishuSummary: { type: 'string', maxLength: 300 },
+        githubPublicSummary: { type: 'string', maxLength: 300 },
+        githubPublicEvidence: { type: 'array', minItems: 1, maxItems: 5, items: { type: 'string', maxLength: 300 } } } },
+    output: {
+      schema: { type: 'object', required: ['ticketId', 'stage'], additionalProperties: false,
+        properties: { ticketId: { type: 'string' }, round: { type: 'integer' }, stage: { type: 'string' } } },
+      render: (_args, value) => [{ type: 'text', text: '已验收 · ' + value.ticketId }],
+    },
+    async execute({ ticketId, round, reason, feishuSummary, githubPublicSummary, githubPublicEvidence }, exec) {
+      const owner = await callerOwner(ctx, api, exec)
+      if (exec.parent !== undefined || exec.environment !== undefined) throw new Error('只可在原生 L2 回合验收。')
+      const inputs = await readTurnInputs(exec, { includeContent: true })
+      const notice = inputs.some(({ seq, source }) => Number.isSafeInteger(seq) && source.kind === 'user'
+        && api.router.isWorkspaceResultNotice({ ticketId, round, ownerId: owner.id, sessionId: owner.sessionId, requestId: source.rpcId }))
+      if (!notice) {
+        const { content } = directNativeInput(inputs)
+        if (content?.length !== 1 || content[0]?.type !== 'text' || content[0].text?.trim() !== '验收 ' + ticketId) {
+          throw new Error('请在原生主会话明确输入「验收 工单编号」。')
+        }
+      }
+      requireCurrentBinding(api, owner)
+      return api.router.reviewWorkspaceResult({ ownerId: owner.id, sessionId: owner.sessionId, ticketId, round, reason, feishuSummary,
+        publicResult: { summary: githubPublicSummary, evidence: githubPublicEvidence } })
+    },
+  })
+
+  ctx.tools.register({
     name: 'review_cross_repo_division',
-    description: '核验分工当前轮的 ready 记录和原生会话证据，记录通过、退回或待决定。只接受原 L2 的原生用户输入或同回合受信的该分工 ready 通知。reason 留存完整核验依据，feishuSummary 只写可在父工单原话题公开的业务结论。',
+    description: '核验分工当前轮的 ready 和原生证据，记录通过、退回或待决定。reason 留存核验依据，feishuSummary 只写可发原飞书话题的公开结论。用户在原生 L2 输入「补充飞书摘要 分工编号 轮次 裁决」时，传 ticketId、round、decision 和 feishuSummary，省略 reason，给原裁决补公开摘要。',
     parameters: {
-      type: 'object', additionalProperties: false, required: ['ticketId', 'round', 'decision', 'reason'],
+      type: 'object', additionalProperties: false, required: ['ticketId', 'round', 'decision'],
       properties: {
         ticketId: { type: 'string', description: '分工工单编号' }, round: { type: 'integer', minimum: 1 },
         decision: { type: 'string', enum: ['pass', 'return', 'needs-decision'] },
-        reason: { type: 'string', description: 'L2 独立核验的证据、返工范围或待决定事项' },
-        feishuSummary: { type: 'string', description: '可选：面向飞书原话题的单行业务结论，省略日志、密钥和内部路径' },
+        reason: { type: 'string', description: '新裁决必填。原裁决的公开摘要补充须省略此字段。' },
+        feishuSummary: { type: 'string', description: '父工单已关联飞书时必填，写可公开的业务结论或待决定事项，省略日志、密钥和内部路径' },
       },
     },
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['ticketId', 'round', 'stage', 'duplicate'],
-        properties: { ticketId: { type: 'string' }, round: { type: 'integer' }, stage: { type: 'string' }, duplicate: { type: 'boolean' } } },
+        properties: { ticketId: { type: 'string' }, round: { type: 'integer' }, stage: { type: 'string' },
+          duplicate: { type: 'boolean' }, summaryRecorded: { type: 'boolean' } } },
       render: (_args, value) => [{ type: 'text',
-        text: '分工 ' + value.ticketId + ' · 第 ' + value.round + ' 轮 · ' + STAGE_TEXT[value.stage] + (value.duplicate ? ' · 沿用原裁决' : '') }],
+        text: value.summaryRecorded ? '分工 ' + value.ticketId + ' 的公开摘要已登记。'
+          : '分工 ' + value.ticketId + ' · 第 ' + value.round + ' 轮 · ' + STAGE_TEXT[value.stage] + (value.duplicate ? ' · 沿用原裁决' : '') }],
     },
     async execute({ ticketId, round, decision, reason, feishuSummary }, exec) {
       const owner = await callerOwner(ctx, api, exec)
-      await currentInput(api, exec, { ownerId: owner.id, directOnly: true, divisionReview: { ticketId, round } })
+      if (reason === undefined) {
+        const { content } = directNativeInput(await readTurnInputs(exec, { includeContent: true }))
+        const command = '补充飞书摘要 ' + ticketId + ' ' + round + ' ' + decision
+        if (content?.length !== 1 || content[0]?.type !== 'text' || content[0].text?.trim() !== command) {
+          throw new Error('请在原生主会话单独发送「补充飞书摘要 分工编号 轮次 裁决」。')
+        }
+      } else {
+        await currentInput(api, exec, { ownerId: owner.id, directOnly: true, divisionReview: { ticketId, round } })
+      }
       requireCurrentBinding(api, owner)
       return api.router.reviewCrossRepoDivision({ ownerId: owner.id, sessionId: owner.sessionId, ticketId, round, decision, reason, feishuSummary })
     },
@@ -815,11 +893,20 @@ export function apply(ctx) {
     },
     output: {
       schema: { type: 'object', properties: { ticketId: { type: 'string' }, stage: { type: 'string' }, stageText: { type: 'string' } }, required: ['ticketId', 'stage', 'stageText'], additionalProperties: false },
-      render: (_args, value) => [{ type: 'text', text: '任务 ' + value.ticketId + ' 已转入' + value.stageText + '（' + value.stage + '）' }],
+      render: (_args, value) => [{ type: 'text', text: '任务 ' + value.ticketId + (value.stage === 'ignored'
+        ? ' 的回执仅进入审计。' : ' 已转入' + value.stageText + '（' + value.stage + '）') }],
     },
     execute: async (args, exec) => {
       const owner = await callerOwner(ctx, api, exec)
       const ownedTicket = mustOwnTicket(api, owner, args.ticketId)
+      if (ownedTicket.backgroundHandoff) {
+        const { ticketId, summary, question, failure, evidence } = args
+        const inputs = await readTurnInputs(exec, { inheritRetryOrigin: true })
+        requireCurrentBinding(api, owner)
+        const late = api.router.recordTransferredReport({ ticketId, sessionId: owner.sessionId, inputs,
+          report: { summary, question, failure, evidence } })
+        if (late) return { ticketId, stage: late.stage, stageText: '仅审计，原事项已移交' }
+      }
       requireLegacyTicket(ownedTicket)
       const modes = [args.summary !== undefined, args.question !== undefined, args.failure !== undefined].filter(Boolean).length
       if (modes !== 1) throw new Error('report: give exactly one of summary / question / failure')

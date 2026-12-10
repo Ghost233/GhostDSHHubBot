@@ -16,6 +16,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
+import { validGitHubRepo } from './github-result.js'
 
 /** A registry rule violation: unknown id, bad kind, missing identity fields. Carries a machine-readable code like TaskError (双轴审查 P2). */
 export class RegistryError extends Error {
@@ -159,8 +160,14 @@ export class OwnerRegistry {
         || typeof repo.cwd !== 'string' || !isAbsolute(repo.cwd)) throw new RegistryError('invalid workspace repository')
       const name = repo.name.toLowerCase(), path = resolve(repo.cwd)
       if (names.has(name) || paths.has(path)) throw new RegistryError('duplicate workspace repository')
+      if (repo.githubRepo !== undefined && !validGitHubRepo(repo.githubRepo)) throw new RegistryError('invalid GitHub repository identity')
+      const prior = existing?.repositories?.find(item => item.name === repo.name && item.cwd === path)
+      if (prior?.githubRepo && repo.githubRepo && prior.githubRepo.toLowerCase() !== repo.githubRepo.toLowerCase()) {
+        throw new RegistryError('GitHub 仓库身份已变化；请先移除原绑定，再明确添加新绑定。')
+      }
       names.add(name); paths.add(path)
-      return { name: repo.name, cwd: path }
+      const githubRepo = repo.githubRepo ?? prior?.githubRepo
+      return { name: repo.name, cwd: path, ...(githubRepo && { githubRepo }) }
     })
     for (const owner of this.list()) {
       if (owner.id === id || owner.kind !== 'workspace' || owner.recycled) continue

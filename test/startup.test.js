@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { registerHooks } from 'node:module'
 import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { Readable } from 'node:stream'
@@ -13,6 +12,7 @@ import { GitHubSource, realGit } from '../src/github.js'
 import { handleOfficialImMessage, deliverOfficialImReplies } from '../src/official-im.js'
 import { installNativeSteer } from '../src/native-steer.js'
 import { retryOutboxRows } from '../src/outbox.js'
+import { acceptFeishuReceipt } from './feishu-receipt-fixture.mjs'
 
 const contexts = [['package Cordis', PackageContext]]
 if (process.env.DSH_TEST_RUNTIME_ROOT) {
@@ -99,8 +99,149 @@ test('official IM mode does not read or connect the legacy Feishu binding', asyn
   const status = (await settings.read()).feishu.status
   assert.equal(status.transport, 'dsh-im')
   assert.equal(status.credentialState, 'missing')
-  await assert.rejects(settings.startFeishuRegister(), /官方 IM.*Bots/)
+  assert.equal(settings.startFeishuRegister, undefined)
   assert.equal(credentialReads, 0)
+})
+
+test('native restart recovery wakes only the same interrupted queued prompt', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-queued-recovery-'))
+  const root = new PackageContext()
+  const sessionId = 'session-old-owner', requestId = 'hub-bot-route-fixture'
+  const message = { id: 'original-message', role: 'user', source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'fixture' }] }
+  let events, current = true, changedDuringRead = false, followups = []
+  const session = { id: sessionId, inheritedEventCount: 0, get seq() { return events.length },
+    async readEvents(start, end) { if (changedDuringRead) current = false; return events.slice(start, end) } }
+  const inbox = { nextTurn: [], nextStep: [], remove(id) {
+    const index = this.nextTurn.findIndex(item => item.id === id)
+    if (index < 0) return false
+    this.nextTurn.splice(index, 1)
+    return true
+  } }
+  const agent = { id: sessionId, session, inbox, status: 'idle', followup(item) { followups.push(item); inbox.nextTurn.push(item) } }
+  const reset = () => {
+    current = true; changedDuringRead = false; followups = []; agent.status = 'idle'
+    inbox.nextTurn = [message]; inbox.nextStep = []
+    events = [
+      { seq: 0, type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [message] } },
+      { seq: 1, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-turn', removedCount: 1, inserted: [] } },
+      { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } },
+      { seq: 4, type: 'agent/inbox/spliced', data: { target: 'next-turn', inserted: [message] } },
+    ]
+  }
+  reset()
+  root.provide('sessionController', { resolveAgent: async () => ({ agent }) })
+  root.provide('sessionPersistence', { async flush() {}, async stat() { return { eventCount: events.length } },
+    async open(id) { return { id, inheritedEventCount: 0,
+      async read(offset, count) { return { events: events.slice(offset, offset + count) } }, async close() {} } } })
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  const { sessions } = root.reflect.get('hubBot', false)
+  const recover = () => sessions.recoverQueuedPrompt({ sessionId, requestId, isCurrent: () => current })
+
+  assert.equal(await recover(), 'woken')
+  assert.deepEqual(followups, [message], 'the original message identity and content are retained')
+  reset()
+  events[3].data.reason = { kind: 'aborted', reason: { kind: 'user' } }
+  assert.equal(await recover(), 'unavailable', 'a user-stopped turn must not be restarted')
+  assert.deepEqual(followups, [])
+  reset()
+  inbox.nextTurn.push({ ...message, id: 'another-message', source: { kind: 'user', rpcId: 'other-request' } })
+  assert.equal(await recover(), 'unavailable', 'other queued work must not be woken or reordered')
+  assert.deepEqual(followups, [])
+  reset()
+  changedDuringRead = true
+  assert.equal(await recover(), 'unavailable', 'the binding must still be current after the history read')
+  assert.deepEqual(followups, [])
+  reset()
+  events.push({ seq: 5, type: 'turn/start', data: { turn: 2 } }, { seq: 6, type: 'user/message', data: message })
+  assert.equal(await recover(), 'started', 'a prompt already consumed must never be requeued')
+  assert.deepEqual(followups, [])
+})
+
+test('native restart inspection associates an ending only with the requested task turns', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-restart-outcome-'))
+  const root = new PackageContext(), sessionId = 'session-outcome', requestId = 'task-request'
+  let events = [], includeCount = true, revision = 'fixture-revision-1', changeRevisionOnRead = false
+  root.provide('sessionController', {})
+  root.provide('sessionPersistence', { async flush() {}, async stat() { return { revision, ...(includeCount && { eventCount: events.length }) } },
+    async open(id) { return { id, inheritedEventCount: 0,
+      async read(offset, count) { if (changeRevisionOnRead) revision = 'fixture-revision-2'; return { events: events.slice(offset, offset + count) } }, async close() {} } } })
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  const { sessions } = root.reflect.get('hubBot', false)
+  const turn = (number, id, reason) => [
+    { type: 'turn/start', data: { turn: number } },
+    { type: 'user/message', data: { source: { kind: 'user', rpcId: id } } },
+    ...(reason ? [{ type: 'turn/end', data: { turn: number, reason } }] : []),
+  ]
+  const set = entries => { events = entries.map((entry, seq) => ({ ...entry, seq })) }
+  const check = (...requestIds) => sessions.lastManagedPromptEnd({ sessionId, requestIds })
+
+  set([...turn(1, requestId, { kind: 'aborted', reason: { kind: 'user' } }),
+    ...turn(2, 'unrelated', { kind: 'completed' })])
+  assert.deepEqual(await check(requestId), { status: 'stopped', requestId, endSeq: 2 })
+  assert.deepEqual(await check('unrelated'), { status: 'completed', requestId: 'unrelated', endSeq: 5 })
+  set([...turn(1, requestId, { kind: 'completed' }),
+    ...turn(2, 'unrelated', { kind: 'aborted', reason: { kind: 'user' } })])
+  assert.deepEqual(await check(requestId), { status: 'completed', requestId, endSeq: 2 }, 'another task\'s stop must not be attributed to this task')
+  set(turn(1, requestId, { kind: 'interrupted' }))
+  assert.deepEqual(await check(requestId), { status: 'interrupted', requestId, endSeq: 2 })
+  set([...turn(1, requestId, { kind: 'aborted', reason: { kind: 'user' } }),
+    ...turn(2, 'new-explicit-work', { kind: 'completed' })])
+  assert.deepEqual(await check(requestId, 'new-explicit-work'), { status: 'completed', requestId: 'new-explicit-work', endSeq: 5 })
+  set([...turn(1, requestId, { kind: 'completed' }),
+    ...turn(2, 'new-explicit-work', { kind: 'aborted', reason: { kind: 'user' } })])
+  assert.deepEqual(await check(requestId, 'new-explicit-work'), { status: 'stopped', requestId: 'new-explicit-work', endSeq: 5 })
+  set([...turn(1, requestId, { kind: 'completed' }), ...turn(2, requestId)])
+  assert.equal(await check(requestId), undefined, 'an open matching turn has no verified outcome')
+  events[1].seq = 7
+  assert.equal(await check(requestId), undefined, 'a gap in the native event history is not proof')
+  set([...turn(1, requestId), ...turn(2, 'unrelated', { kind: 'completed' })])
+  assert.equal(await check(requestId), undefined, 'overlapping native turns are not proof')
+  set(turn(1, requestId, { kind: 'aborted', reason: { kind: 'user' } }))
+  includeCount = false
+  assert.deepEqual(await check(requestId), { status: 'stopped', requestId, endSeq: 2 }, 'a stable DSH revision is sufficient without an event count')
+  changeRevisionOnRead = true
+  assert.equal(await check(requestId), undefined, 'a changed native history is not proof')
+})
+
+test('an enabled legacy profile waits for official IM without reading any old credentials', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-official-only-'))
+  const root = new PackageContext()
+  let oldCredentialReads = 0
+  let handle
+  root.provide('sessionController', {})
+  root.provide('sessionPersistence', {})
+  root.provide('credentials', { async readRecord() { oldCredentialReads++; return undefined } })
+  root.provide('webServer', { host: '127.0.0.1', port: 3199, register(entry) {
+    handle = entry.handler
+    return () => {}
+  } })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false },
+    devApi: { token: 'official-only-fixture-token' },
+    feishu: { enabled: true, credentialRef: 'hub-bot/feishu', botOpenId: 'ou_fixture' } })
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  await setImmediate()
+  const status = (await root.reflect.get('hubBotSettings', false).read()).feishu.status
+  assert.equal(oldCredentialReads, 0)
+  assert.equal(status.transport, 'dsh-im')
+  assert.equal(status.wsState, 'off')
+  assert.match(status.error, /imSourceId/)
+  for (const path of ['feishu/register', 'feishu/simulate', 'self-test']) {
+    let httpCode
+    await handle({ url: '/hub-bot/api/' + path, method: 'POST',
+      headers: { host: '127.0.0.1:3199', 'x-hub-bot-token': 'official-only-fixture-token' } }, {
+      writeHead(code) { httpCode = code }, end() {},
+    })
+    assert.equal(httpCode, 410)
+  }
+  assert.equal(oldCredentialReads, 0)
 })
 
 test('native workspace Stop fences the public open turn and reads only its durable ending', async t => {
@@ -138,6 +279,7 @@ test('native workspace Stop fences the public open turn and reads only its durab
   const target = { ...request, ...await sessions.captureActiveTurn(request) }
   assert.deepEqual({ startSeq: target.startSeq, turn: target.turn, startedAt: target.startedAt }, { startSeq: 0, turn: 1, startedAt })
   assert.equal(await sessions.readActiveTurnEnd(target), undefined)
+  assert.equal(await sessions.hasEndedPrompt({ sessionId, requestId: workRequestId }), false)
   events.push({ seq: 4, type: 'step/end', data: { turn: 1, step: 1 } })
   assert.deepEqual(sessions.cancelActiveTurn({ ...target, isCurrent: () => true }), { accepted: true })
   events.push({ seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
@@ -146,6 +288,8 @@ test('native workspace Stop fences the public open turn and reads only its durab
   assert.deepEqual(sessions.cancelActiveTurn({ ...target, isCurrent: () => true }), { accepted: false })
   assert.deepEqual(cancels, [{ sessionId }])
   assert.deepEqual(await sessions.readActiveTurnEnd(target), { seq: 5, reason: 'aborted', cause: 'user' })
+  assert.equal(await sessions.hasEndedPrompt({ sessionId, requestId: workRequestId }), true)
+  assert.equal(await sessions.hasEndedPrompt({ sessionId, requestId: 'queued' }), false)
   const steer = { ...target, requestId: 'distinct-steer', step: 2, text: '原指令' }
   assert.deepEqual(await sessions.readActiveSteer(steer), { seq: 5, status: 'missed', step: 2 })
   const source = { kind: 'im', form: 'relay' }
@@ -162,6 +306,81 @@ test('native workspace Stop fences the public open turn and reads only its durab
   assert.deepEqual(await sessions.readActiveSteer(steer), { seq: 7, status: 'consumed', step: 2 })
 })
 
+test('native Steer refuses a model step that began after the official IM event reached this host', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-steer-arrival-'))
+  const root = new PackageContext(), sessionId = 'session-steer-arrival', requestId = 'original-work'
+  const events = [
+    { seq: 0, type: 'turn/start', time: 1000, data: { turn: 1 } },
+    { seq: 1, type: 'step/start', time: 1010, data: { turn: 1, step: 1 } },
+    { seq: 2, type: 'user/message', time: 1011, data: { source: { kind: 'user', rpcId: requestId } } },
+    { seq: 3, type: 'step/end', time: 1150, data: { turn: 1, step: 1 } },
+    { seq: 4, type: 'step/start', time: 1200, data: { turn: 1, step: 2 } },
+  ]
+  const session = { id: sessionId, inheritedEventCount: 0, get seq() { return events.length },
+    readEvents: async (offset, end) => events.slice(offset, end) }
+  const agent = { id: sessionId, session, status: 'running' }
+  root.provide('agents', { get: id => id === sessionId ? agent : undefined,
+    turnBoundaryOf: () => ({ openTurnStartSeq: 0, lastTurn: 1, lastStepStartSeq: 4 }) })
+  root.provide('sessionController', {})
+  root.provide('sessionPersistence', { async flush() {} })
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  const signal = new AbortController().signal
+  await root.waterfall('agent/pre-step', { agent, turn: 1, step: 2, signal }, async () => ({ kind: 'enter', messages: [] }))
+  const stream = root.waterfall('llm/stream', { sessionId, signal, messages: [] }, async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+  })
+  await stream.next()
+  const address = { sessionId, workRequestId: requestId, requestedAt: 1100, steer: true }
+  const { sessions } = root.reflect.get('hubBot', false)
+  assert.deepEqual(await sessions.captureActiveTurn({ ...address, receivedAt: 1100 }), { reason: 'next-step-missed' })
+  assert.deepEqual(await sessions.captureActiveTurn({ ...address, receivedAt: 1200 }), { reason: 'next-step-missed' },
+    'equal millisecond timestamps do not prove the message preceded the step')
+  assert.deepEqual(await sessions.captureActiveTurn({ ...address, receivedAt: 1250 }),
+    { startSeq: 0, turn: 1, startedAt: 1000, step: 3, captureSeq: 5 })
+  events.push({ seq: 5, type: 'llm/retry-started', time: 1300, data: { turn: 1, step: 2, retry: 1 } })
+  assert.deepEqual(await sessions.captureActiveTurn({ ...address, receivedAt: 1250 }), { reason: 'next-step-missed' },
+    'a retry is a later model request even when the native step number did not change')
+  events.pop()
+  const readEvents = session.readEvents
+  session.readEvents = async (offset, end) => {
+    const snapshot = await readEvents(offset, end)
+    events.push({ seq: events.length, type: 'llm/retry-started', time: 1300, data: { turn: 1, step: 2, retry: 1 } })
+    return snapshot
+  }
+  assert.equal(await sessions.captureActiveTurn({ ...address, receivedAt: 1250 }), undefined,
+    'a native event appended during the scan invalidates the saved model-step boundary')
+  session.readEvents = readEvents
+  events.pop()
+  delete events[4].time
+  assert.equal(await sessions.captureActiveTurn({ ...address, receivedAt: 1250 }), undefined,
+    'an untimed native step cannot prove it preceded the IM arrival')
+  assert.equal(await sessions.captureActiveTurn({ ...address, receivedAt: undefined }), undefined,
+    'the host cannot establish next-step timing without the official receive time')
+  await stream.return()
+})
+
+test('native Steer refuses a captured event cursor that has changed before admission', async () => {
+  const root = new PackageContext(), signal = new AbortController().signal
+  const agent = { session: { id: 'native-steer-cursor', seq: 5 }, inbox: { nextStep: [], nextTurn: [], remove() {} }, inject() {} }
+  const active = { agent, startSeq: 0, turn: 1 }
+  const port = installNativeSteer(root, { agents: { get: () => agent }, activeTurnOf: () => active })
+  await root.waterfall('agent/pre-step', { agent, turn: 1, step: 1, signal }, async () => ({ kind: 'enter', messages: [] }))
+  const stream = root.waterfall('llm/stream', { sessionId: agent.session.id, signal, messages: [] }, async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+  })
+  await stream.next()
+  const command = { sessionId: agent.session.id, startSeq: 0, turn: 1, step: 2, requestId: 'cursor-check', text: 'steer',
+    isCurrent: () => true, recordConsumption() {} }
+  assert.deepEqual(port.steerActiveTurn({ ...command, captureSeq: 4 }), { accepted: false },
+    'a retry or other native event after capture must be rechecked before delivery')
+  assert.deepEqual(port.steerActiveTurn(command), { accepted: false }, 'older prepared controls without a cursor cannot prove their boundary')
+  assert.deepEqual(port.steerActiveTurn({ ...command, captureSeq: 5 }), { accepted: true })
+  await stream.return()
+})
+
 test('the native Steer hook binds raw text to one proposal, requires a response, and drops replacement or retry input', async () => {
   const root = new PackageContext()
   const makeAgent = id => {
@@ -173,7 +392,7 @@ test('the native Steer hook binds raw text to one proposal, requires a response,
       }
       return false
     }
-    return { session: { id }, inbox: { nextStep, nextTurn, remove }, inject(message) { nextStep.push(message) } }
+    return { session: { id, seq: 0 }, inbox: { nextStep, nextTurn, remove }, inject(message) { nextStep.push(message) } }
   }
   const a = makeAgent('native-a'), b = makeAgent('native-b')
   const live = new Map([[a.session.id, { agent: a, startSeq: 9, turn: 2 }], [b.session.id, { agent: b, startSeq: 3, turn: 1 }]])
@@ -191,7 +410,7 @@ test('the native Steer hook binds raw text to one proposal, requires a response,
   assert.equal((await first.next()).value.type, 'block-start')
   const evidence = [], text = '\t原指令\r\n  '
   const send = (requestId, step) => port.steerActiveTurn({ ...live.get(a.session.id), sessionId: a.session.id, requestId,
-    step, text, isCurrent: () => true, recordConsumption: value => evidence.push(value) })
+    step, captureSeq: 0, text, isCurrent: () => true, recordConsumption: value => evidence.push(value) })
   assert.deepEqual(send('exact-steer', 2), { accepted: true })
   assert.deepEqual(a.inbox.nextStep.map(message => [message.source.kind, message.content]), [['runtime-context', []]])
   assert.deepEqual((await propose(b, 1, 2, signalB)).messages, [])
@@ -219,22 +438,94 @@ test('the native Steer hook binds raw text to one proposal, requires a response,
   assert.deepEqual(evidence, [{ status: 'consumed', step: 2 }])
 })
 
+test('a replacement Steer hook preserves a running native proposal without adopting another agent', async () => {
+  const first = new PackageContext(), replacement = new PackageContext()
+  const nextStep = []
+  const agent = { session: { id: 'native-reloaded', seq: 18 }, inbox: { nextStep, nextTurn: [], remove(id) {
+    const at = nextStep.findIndex(item => item.id === id)
+    return at >= 0 && Boolean(nextStep.splice(at, 1).length)
+  } }, inject(message) { nextStep.push(message) } }
+  const active = { agent, startSeq: 11, turn: 4 }
+  const lookup = { agents: { get: id => id === agent.session.id ? agent : undefined, turnBoundaryOf: () => ({ lastStepStartSeq: 17 }) },
+    activeTurnOf: id => id === agent.session.id ? active : undefined }
+  installNativeSteer(first, lookup)
+  const signal = new AbortController().signal
+  await first.waterfall('agent/pre-step', { agent, turn: 4, step: 2, signal }, async () => ({ kind: 'enter', messages: [] }))
+  const previousStream = first.waterfall('llm/stream', { sessionId: agent.session.id, signal, messages: [] }, async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+  })
+  await previousStream.next()
+  const port = installNativeSteer(replacement, lookup)
+  assert.equal(port.nextStep(active), 3)
+  assert.equal(port.nextStep({ ...active, agent: { ...agent } }), undefined)
+  const consumed = []
+  assert.deepEqual(port.steerActiveTurn({ ...active, sessionId: agent.session.id, step: 3, requestId: 'reloaded-steer',
+    captureSeq: 18, text: '恢复后原文', isCurrent: () => true, recordConsumption: value => consumed.push(value) }), { accepted: true })
+  const next = await replacement.waterfall('agent/pre-step', { agent, turn: 4, step: 3, signal },
+    async () => ({ kind: 'enter', messages: nextStep.splice(0) }))
+  assert.deepEqual(next.messages.map(item => item.content), [[{ type: 'text', text: '恢复后原文' }]])
+  const response = replacement.waterfall('llm/stream', { sessionId: agent.session.id, signal, messages: next.messages },
+    async function* () { yield { type: 'text-delta', text: 'verified' } })
+  await response.next()
+  assert.deepEqual(consumed, [{ status: 'consumed', step: 3 }])
+})
+
+test('a reloaded Steer hook refuses a proposal after its original model stream or step changed', async () => {
+  const first = new PackageContext(), replacement = new PackageContext()
+  const agent = { session: { id: 'native-reload-boundary' }, inbox: { nextStep: [], nextTurn: [], remove() {} }, inject() {} }
+  const active = { agent, startSeq: 11, turn: 4 }
+  let stepStartSeq = 17
+  const lookup = { agents: { get: () => agent, turnBoundaryOf: () => ({ lastStepStartSeq: stepStartSeq }) }, activeTurnOf: () => active }
+  installNativeSteer(first, lookup)
+  const signal = new AbortController().signal
+  await first.waterfall('agent/pre-step', { agent, turn: 4, step: 2, signal }, async () => ({ kind: 'enter', messages: [] }))
+  const stream = first.waterfall('llm/stream', { sessionId: agent.session.id, signal, messages: [] }, async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+  })
+  await stream.next()
+  const port = installNativeSteer(replacement, lookup)
+  assert.equal(port.nextStep(active), 3)
+  stepStartSeq = 30
+  assert.equal(port.nextStep(active), undefined, 'a later native step invalidates the saved proposal')
+  stepStartSeq = 17
+  await stream.return()
+  assert.equal(port.nextStep(active), undefined, 'an ended old stream no longer proves the next step')
+})
+
 test('authenticated settings bind a DSH workspace only to selected Home Repo repositories', async t => {
   const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-workspace-settings-'))
   await writeFile(join(homeRepo, 'AGENTS.md'), '# Home Repo\n\n## 仓库地图\n\n| 仓库 | 路径 | 说明 |\n| --- | --- | --- |\n| Alpha | ./Alpha | test |\n| Beta | ./Beta | test |\n\n## 规范\n')
+  for (const name of ['Alpha', 'Beta']) {
+    await mkdir(join(homeRepo, name))
+    await realGit(['-C', join(homeRepo, name), 'init', '-q'])
+  }
+  await realGit(['-C', join(homeRepo, 'Alpha'), 'remote', 'add', 'origin', 'https://github.com/fixture/Alpha.git'])
   const root = new PackageContext()
   const creates = []
   const nativeSessions = new Map()
+  const attachedSessions = []
+  const nativeEvents = new Map()
+  root.provide('tools', { register: () => () => {} })
   root.provide('sessionController', {
     async create(request) {
       creates.push(request)
       nativeSessions.set(request.sessionId, { header: { cwd: join(homeRepo, 'workspace-a'), agentPreset: request.agentPreset } })
+      nativeEvents.set(request.sessionId, [])
       return { sessionId: request.sessionId, agentPreset: request.agentPreset }
     },
+    async projections({ sessionId }) { return { kind: 'sequenced', values: { agentPreset: nativeSessions.get(sessionId)?.header.agentPreset } } },
+    async prompt({ sessionId, requestId }) {
+      nativeEvents.get(sessionId).push({ type: 'turn/start', seq: 0 },
+        { type: 'user/message', seq: 1, data: { source: { kind: 'user', rpcId: requestId } } })
+      return { accepted: true }
+    },
   })
-  root.provide('sessionPersistence', { async flush() {}, async stat(id) { return nativeSessions.get(id) ?? null } })
-  root.provide('workspaceRegistry', { list: () => [
-    { id: 'ws-a', title: 'Workspace A', path: join(homeRepo, 'workspace-a'), sessionIds: [...nativeSessions.keys()] },
+  root.provide('sessionPersistence', { async flush() {}, async stat(id) { return nativeSessions.get(id) ?? null },
+    async open(id) { return { id, inheritedEventCount: 0, async read(offset, size) { return { events: nativeEvents.get(id).slice(offset, offset + size) } }, async close() {} } },
+  })
+  root.provide('workspaceRegistry', { get: id => id === 'ws-a' ? { path: join(homeRepo, 'workspace-a'),
+    async attachSession(sessionId) { if (!attachedSessions.includes(sessionId)) attachedSessions.push(sessionId) } } : null, list: () => [
+    { id: 'ws-a', title: 'Workspace A', path: join(homeRepo, 'workspace-a'), sessionIds: [...attachedSessions] },
     { id: 'ws-b', title: 'Workspace B', path: join(homeRepo, 'workspace-b'), sessionIds: [] },
     { id: 'ws-chief', title: 'Chief', path: join(homeRepo, '.hub-bot/chief'), sessionIds: [] },
   ] })
@@ -245,16 +536,38 @@ test('authenticated settings bind a DSH workspace only to selected Home Repo rep
   const settings = root.reflect.get('hubBotSettings', false)
   const catalog = await settings.workspaceCatalog()
   assert.deepEqual(catalog.repositories.map(item => item.name), ['Alpha', 'Beta'])
+  assert.deepEqual(catalog.repositories.map(item => item.githubRepo), ['fixture/Alpha', null])
   assert.ok(!catalog.workspaces.some(item => item.workspaceId === 'ws-chief'))
-  const owner = await settings.configureWorkspace({ workspaceId: 'ws-a', repositories: ['Alpha', 'Beta'] })
+  const selection = { workspaceId: 'ws-a', repositories: ['Alpha', 'Beta'],
+    githubRepositories: [{ name: 'Alpha', repo: 'fixture/Alpha' }] }
+  await realGit(['-C', join(homeRepo, 'Alpha'), 'remote', 'set-url', 'origin', 'https://github.com/outsider/Changed.git'])
+  await assert.rejects(settings.configureWorkspace(selection), /origin|变更|变化/i)
+  await realGit(['-C', join(homeRepo, 'Alpha'), 'remote', 'set-url', 'origin', 'https://github.com/fixture/Alpha.git'])
+  const owner = await settings.configureWorkspace(selection)
   assert.equal(owner.workspaceId, 'ws-a')
   assert.equal(owner.status, 'created')
   assert.ok(owner.sessionId)
-  assert.deepEqual(creates, [{ workspaceId: 'ws-a', sessionId: owner.sessionId, agentPreset: 'hub-bot-owner' }])
+  assert.deepEqual(creates, [{ cwd: join(homeRepo, 'workspace-a'), sessionId: owner.sessionId, agentPreset: 'hub-bot-owner' }])
+  const hub = root.reflect.get('hubBot', false)
+  const initialization = hub.router.workspaceOwnerInitialization(owner.sessionId)
+  assert.equal(await hub.router.sessions.hasStartedPrompt({ sessionId: owner.sessionId, requestId: initialization.requestId }), true)
+  assert.equal(await hub.router.sessions.hasStartedPrompt({ sessionId: owner.sessionId, requestId: 'unrelated' }), false)
   assert.equal((await settings.configureWorkspace({ workspaceId: 'ws-a', repositories: ['Alpha', 'Beta'] })).sessionId, owner.sessionId)
   assert.equal(creates.length, 1)
   assert.equal((await settings.listOwners()).find(item => item.id === 'chief').sessionId, null)
   assert.deepEqual(owner.repositories.map(item => item.cwd), [join(homeRepo, 'Alpha'), join(homeRepo, 'Beta')])
+  assert.deepEqual(owner.repositories.map(item => item.githubRepo ?? null), ['fixture/Alpha', null])
+  await realGit(['-C', join(homeRepo, 'Alpha'), 'remote', 'set-url', 'origin', 'https://github.com/outsider/Changed.git'])
+  const unchanged = await settings.configureWorkspace({ workspaceId: 'ws-a', repositories: ['Alpha', 'Beta'] })
+  assert.equal(unchanged.repositories[0].githubRepo, 'fixture/Alpha', 'a routine save never retargets an existing identity')
+  await assert.rejects(settings.configureWorkspace({ ...selection,
+    githubRepositories: [{ name: 'Alpha', repo: 'outsider/Changed' }] }), /身份|移除/i)
+  await realGit(['-C', join(homeRepo, 'Alpha'), 'remote', 'set-url', 'origin', 'https://github.com/fixture/Alpha.git'])
+  nativeSessions.get(owner.sessionId).header.agentPreset = 'standard'
+  await assert.rejects(settings.configureWorkspace({ workspaceId: 'ws-a', repositories: ['Beta'] }), /preset|负责人会话/i)
+  assert.deepEqual(hub.registry.get(owner.id).repositories.map(item => item.name), ['Alpha', 'Beta'],
+    'a changed owner preset must not partially save the repository list')
+  nativeSessions.get(owner.sessionId).header.agentPreset = 'hub-bot-owner'
   assert.ok((await settings.listOwners()).some(item => item.id === owner.id && item.repositories.length === 2))
   await assert.rejects(settings.configureWorkspace({ workspaceId: 'ws-a', repositories: ['../outside'] }), /repository|仓库/i)
   await assert.rejects(settings.configureWorkspace({ workspaceId: 'ws-missing', repositories: ['Alpha'] }), /workspace|工作区/i)
@@ -441,12 +754,89 @@ test('one stalled repository does not stop another repository scheduled cycle', 
   assert.equal(counts.Beta, 2)
 })
 
+test('scheduled prechecks start for a resolved repository while another origin is stalled', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-github-discovery-independent-'))
+  const root = new PackageContext(), gate = Promise.withResolvers(), discovered = Promise.withResolvers(), checked = Promise.withResolvers()
+  t.mock.method(GitHubSource.prototype, 'watchedRepos', async onResolved => {
+    if (typeof onResolved === 'function') onResolved({ repo: 'fixture/Beta' })
+    discovered.resolve()
+    await gate.promise
+    return [{ repo: 'fixture/Beta' }]
+  })
+  t.mock.method(GitHubSource.prototype, 'precheckRepo', async ({ repo }) => {
+    if (repo === 'fixture/Beta') checked.resolve()
+    return {}
+  })
+  root.provide('sessionController', {})
+  root.provide('sessionPersistence', {})
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false },
+    github: { enabled: true } })
+  t.after(async () => { gate.resolve(); await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  await discovered.promise
+  let timer
+  try {
+    const started = await Promise.race([
+      checked.promise.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 500) }),
+    ])
+    assert.equal(started, true, 'B scheduled precheck must start before A discovery returns')
+  } finally { clearTimeout(timer) }
+})
+
+test('a changed GitHub configuration starts fresh discovery without waiting for the old one', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-github-discovery-reconfigure-'))
+  const root = new PackageContext(), entered = Promise.withResolvers(), gate = Promise.withResolvers(), checked = Promise.withResolvers()
+  let discoveries = 0
+  t.mock.method(GitHubSource.prototype, 'watchedRepos', async onResolved => {
+    if (++discoveries === 1) {
+      entered.resolve()
+      await gate.promise
+      if (typeof onResolved === 'function') onResolved({ repo: 'fixture/Old' })
+      return [{ repo: 'fixture/Old' }]
+    }
+    if (typeof onResolved === 'function') onResolved({ repo: 'fixture/New' })
+    return [{ repo: 'fixture/New' }]
+  })
+  const checks = []
+  t.mock.method(GitHubSource.prototype, 'precheckRepo', async ({ repo }) => {
+    checks.push(repo)
+    if (repo === 'fixture/New') checked.resolve()
+    return {}
+  })
+  root.provide('sessionController', {})
+  root.provide('sessionPersistence', {})
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false },
+    github: { enabled: true } })
+  t.after(async () => { gate.resolve(); await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  await entered.promise
+  const settings = root.reflect.get('hubBotSettings', false)
+  await settings.update({ github: { enabled: false } })
+  await settings.update({ github: { enabled: true } })
+  let timer
+  try {
+    const started = await Promise.race([
+      checked.promise.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 500) }),
+    ])
+    assert.equal(started, true, 'the new binding must not wait for a stale origin lookup')
+    gate.resolve()
+    await setImmediate()
+    await setImmediate()
+    assert.ok(!checks.includes('fixture/Old'), 'the stale discovery must not start work')
+  } finally { clearTimeout(timer) }
+})
+
 test('a GitHub discovery finishing during plugin disposal cannot start new repository jobs', async t => {
   const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-github-dispose-'))
   const root = new PackageContext(), started = Promise.withResolvers(), discovery = Promise.withResolvers(), disposing = Promise.withResolvers()
   let discoveries = 0, checks = 0
-  t.mock.method(GitHubSource.prototype, 'watchedRepos', async () => {
+  t.mock.method(GitHubSource.prototype, 'watchedRepos', async onResolved => {
     if (++discoveries === 1) { started.resolve(); await discovery.promise }
+    if (typeof onResolved === 'function') onResolved({ repo: 'fixture/repo' })
     return [{ repo: 'fixture/repo' }]
   })
   t.mock.method(GitHubSource.prototype, 'precheckRepo', async () => { checks++; return {} })
@@ -504,73 +894,6 @@ test('manual GitHub precheck and intake use distinct authenticated routes', asyn
   assert.equal((await request('poll', { repo: 'fixture/missing' })).status, 404)
 })
 
-test('Feishu registration acknowledgement and asynchronous write failure are separately observable', { timeout: 3000 }, async t => {
-  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-registration-'))
-  const controller = new PackageContext()
-  const writing = Promise.withResolvers()
-  const releaseWrite = Promise.withResolvers()
-  const fixtureSecret = 'synthetic-only-s04-sdk-secret'
-  const source = new URL('../src/feishu.js', import.meta.url).href
-  const sdk = 'data:text/javascript,' + encodeURIComponent('export const registerApp = async () => (' + JSON.stringify({ client_id: 'fixture-bot', client_secret: fixtureSecret }) + ')')
-  const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
-    if (specifier === '@larksuiteoapi/node-sdk' && context.parentURL === source) return { url: sdk, shortCircuit: true }
-    return nextResolve(specifier, context)
-  } })
-  let route
-  let installed
-  t.after(async () => {
-    releaseWrite.resolve()
-    await installed?.dispose()
-    hooks.deregister()
-    await rm(homeRepo, { recursive: true, force: true })
-  })
-  controller.provide('sessionController', {})
-  controller.provide('sessionPersistence', {})
-  controller.provide('credentials', {
-    async readRecord() { return undefined },
-    async modifyRecord(key) {
-      assert.equal(key, 'hub-bot/feishu')
-      writing.resolve()
-      await releaseWrite.promise
-      throw new Error('mock provider rejected ' + fixtureSecret)
-    },
-  })
-  controller.provide('webServer', { host: '127.0.0.1', port: 3199, register(entry) {
-    route = entry.handler
-    return () => { route = undefined }
-  } })
-  installed = controller.plugin(plugin, {
-    homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false },
-    feishu: { enabled: true }, devApi: { token: 'fixture-registration-token' },
-  })
-  await installed
-  const settings = controller.reflect.get('hubBotSettings', false)
-  async function request(path, method) {
-    let code, body
-    await route({ url: '/hub-bot/api/feishu/' + path, method, headers: { host: '127.0.0.1:3199', 'x-hub-bot-token': 'fixture-registration-token' } }, {
-      writeHead(status) { code = status },
-      end(value) { body = JSON.parse(value) },
-    })
-    return { code, body }
-  }
-  const acknowledgement = await request('register', 'POST')
-  assert.equal(acknowledgement.code, 202)
-  assert.equal(acknowledgement.body.registration, 'pending')
-  await writing.promise
-  const pending = (await request('status', 'GET')).body
-  assert.equal(pending.registration, 'pending')
-  assert.equal(pending.credentialState, 'missing')
-  releaseWrite.resolve()
-  await setImmediate()
-  const failed = (await request('status', 'GET')).body
-  assert.equal(failed.registration, 'failed')
-  assert.equal(failed.credentialState, 'missing')
-  assert.equal(failed.bot, undefined)
-  assert.match(failed.registrationError, /无法保存宿主凭据记录/)
-  assert.doesNotMatch(JSON.stringify(failed), new RegExp(fixtureSecret))
-  assert.deepEqual(JSON.parse(JSON.stringify((await settings.read()).feishu.status)), failed)
-})
-
 test('only a complete own-session history can rule out an in-flight prompt receipt', async t => {
   const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-prompt-receipts-'))
   const Context = contexts.at(-1)[1]
@@ -614,15 +937,18 @@ test('only a complete own-session history can rule out an in-flight prompt recei
   reportCount += 100
   assert.equal(await receipt('incomplete'), undefined)
   reportCount = events.length
+  events[2].seq = 3
+  assert.equal(await receipt('missing-in-gap'), undefined, 'a gap in persisted events cannot prove a prompt was not admitted')
+  events[2].seq = 2
   const pending = hub.sessions.prompt({ sessionId, requestId: 'still-in-flight', text: 'fixture' })
   assert.equal(await receipt('still-in-flight'), undefined)
-  assert.equal(reads.length, 4)
+  assert.equal(reads.length, 5)
   release.resolve({ accepted: true })
   await pending
   assert.equal(await receipt('still-in-flight'), false)
   flushError = true
   assert.equal(await receipt('unflushed'), undefined)
-  assert.equal(reads.length, 5)
+  assert.equal(reads.length, 6)
 })
 
 test('a steer is consumed only after its user message appears inside a model step', async t => {
@@ -697,7 +1023,9 @@ test('GitHub stop removes only its queued IDs or stops its still-current turn', 
   const { sessions } = root.reflect.get('hubBot', false)
   const stop = (isCurrent = () => true) => sessions.stopBackgroundWork({ sessionId, requestIds: [managed], isCurrent })
   const active = () => sessions.hasActiveBackgroundWork({ sessionId, requestIds: [managed] })
+  const activeTurn = () => sessions.hasActiveBackgroundWork({ sessionId, requestIds: [managed], activeTurnOnly: true })
   assert.equal(await active(), true, 'a queued task input is still outstanding')
+  assert.equal(await activeTurn(), false, 'a queued input is not an active native turn')
   assert.deepEqual(await stop(), { status: 'cancelled' })
   assert.deepEqual(removals, [{ sessionId, itemId: 'original-queue-item', action: { kind: 'remove' } }])
   assert.deepEqual(queue.map(item => item.id), ['unrelated-queue-item'])
@@ -707,10 +1035,12 @@ test('GitHub stop removes only its queued IDs or stops its still-current turn', 
   const input = rpcId => ({ seq: 1, type: 'user/message', data: { source: { kind: 'user', rpcId } } })
   events = [{ seq: 0, type: 'turn/start' }, input('unrelated')]
   assert.equal(await active(), false, 'an unrelated running turn does not keep this task running')
+  assert.equal(await activeTurn(), false, 'an unrelated turn must not be adopted')
   assert.deepEqual(await stop(), { status: 'skipped' })
   assert.deepEqual(cancelled, [])
   events = [{ seq: 0, type: 'turn/start' }, input(managed)]
   assert.equal(await active(), true, 'the managed turn is still running')
+  assert.equal(await activeTurn(), true, 'the exact managed turn is running')
   assert.deepEqual(await stop(() => false), { status: 'skipped' })
   stale = true
   assert.deepEqual(await stop(), { status: 'skipped' })
@@ -863,14 +1193,9 @@ test('authenticated handoff summary previews the exact source and carries only t
   assert.equal((await request('owners/handoff-summary', generate, false)).status, 401)
   assert.equal((await request('owners/handoff-summary', { ...generate, expectedSessionId: 'other-fixture' })).status, 400)
   assert.equal(pages.length, 0)
-  async function receive(messageId, text) {
-    return request('feishu/simulate', {
-      sender: { sender_type: 'user', sender_id: { open_id: 'ou_fixture' } },
-      message: { message_id: messageId, chat_id: 'oc_fixture', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text }) },
-    })
-  }
-  assert.equal((await receive(feishuId, '用户的飞书原始讨论')).status, 200)
-  assert.equal((await receive(companionId, '同一合并批次的后续原文')).status, 200)
+  const receive = (messageId, text) => acceptFeishuReceipt(hub.router, messageId, text, { actor: 'ou_fixture', chat: 'oc_fixture' })
+  assert.equal((await receive(feishuId, '用户的飞书原始讨论')).queued, true)
+  assert.equal((await receive(companionId, '同一合并批次的后续原文')).queued, true)
   assert.equal((await request('deliver', {})).status, 200)
   assert.equal(prompts.find(row => row.requestId === 'hub-bot-feishu-' + feishuId)?.sessionId, oldSession)
   const unrelated = hub.registry.create({ kind: 'dir', cwd: homeRepo })
@@ -955,10 +1280,7 @@ test('Feishu private-chat summary is idempotent, editable and usable only by its
     return payload
   }
   async function receive(messageId, text, { sender = actor, chat = chatId, chatType = 'p2p' } = {}) {
-    const result = await post('feishu/simulate', {
-      sender: { sender_type: 'user', sender_id: { open_id: sender } },
-      message: { message_id: messageId, chat_id: chat, chat_type: chatType, message_type: 'text', content: JSON.stringify({ text }) },
-    })
+    const result = await acceptFeishuReceipt(hub.router, messageId, text, { actor: sender, chat, privateChat: chatType === 'p2p' })
     await post('deliver', {})
     const receipt = hub.router.listOutbox().find(row => row.id === 'out-owner-switch-control-feishu-' + messageId)
     assert.equal(receipt?.to, 'feishu:chat:' + chat)
@@ -1057,13 +1379,11 @@ test('Feishu explicit switch and the management panel share a durable owner oper
   const input = { action: 'request', ownerId: owner.id, expectedSessionId: oldSession }
   assert.equal((await request('owners/switch', input, false)).status, 401)
   assert.equal((await request('owners/switch', { ...input, expectedSessionId: 'unrelated-session' })).status, 400)
-  const simulate = (command, messageId = 'om_fixture_switch_wait', actor = 'fixture-feishu-actor') => request('feishu/simulate', {
-    sender: { sender_type: 'user', sender_id: { open_id: actor } },
-    message: { message_id: messageId, chat_id: 'oc_fixture_switch', chat_type: 'p2p', message_type: 'text', content: JSON.stringify({ text: command }) },
-  })
-  assert.equal((await simulate('/hub-switch wait ' + owner.id)).status, 200)
+  const simulate = (command, messageId = 'om_fixture_switch_wait', actor = 'fixture-feishu-actor') =>
+    acceptFeishuReceipt(hub.router, messageId, command, { actor, chat: 'oc_fixture_switch' })
+  assert.equal((await simulate('/hub-switch wait ' + owner.id)).triggerId, 'feishu-om_fixture_switch_wait')
   await request('deliver', {})
-  assert.equal((await simulate('/hub-switch wait ' + owner.id)).body.deduped, true)
+  assert.equal((await simulate('/hub-switch wait ' + owner.id)).deduped, true)
   await hub.router.ownerSwitch.tick()
   const current = (await request('overview')).body.ownerSwitches.find(row => row.ownerId === owner.id)
   assert.equal(current.status, 'waiting')
@@ -1143,7 +1463,8 @@ test('both workspace endpoints keep the same owner facts after replacement and r
     authorization: { actor: 'fixture', source: 'github', at: hub.router.now() },
     source: { kind: 'github', repo: 'fixture/workspace', event: 'issue', issueNumber: 2 } })
   const timer = (await registered.get('timer_create').execute({ ownerId: owner.id, message: 'owned reminder',
-    fireAt: new Date(Date.now() + 60000).toISOString() }, { agent: { id: oldSession } })).timer
+    fireAt: new Date(Date.now() + 60000).toISOString() }, { agent: { id: oldSession, session: { seq: 2,
+      readEvents: async () => [{ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user' } } }] } } })).timer
   async function request(ownerId, authenticated = true) {
     const req = Readable.from([Buffer.from(JSON.stringify({ ownerId }))])
     Object.assign(req, { url: '/hub-bot/api/owners/workspace', method: 'POST',
@@ -1522,8 +1843,10 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   const sessions = new Map()
   const prompts = []
   const stops = []
+  const executions = new Set()
   let activePrompt
   let readableHost = true
+  let lostGitHubNotice
   const ownerSessionId = 'topic-answer-owner'
   const workspaceId = 'topic-answer-workspace'
   const sessionEvents = id => prompts.filter(prompt => prompt.sessionId === id).flatMap((prompt, index) => [
@@ -1537,18 +1860,27 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   root.provide('sessionController', {
     list: async () => ({ items: [...sessions.keys()].map(sessionId => ({ sessionId, cwd: homeRepo,
       running: activePrompt?.sessionId === sessionId })) }),
+    async projections({ sessionId }) {
+      const agentPreset = sessions.get(sessionId)?.header.agentPreset
+      return agentPreset ? { kind: 'sequenced', values: { agentPreset } } : null
+    },
     async state({ sessionId }) {
       if (!readableHost) throw new Error('Cannot inspect the host right now')
-      const active = activePrompt?.sessionId === sessionId
+      const active = activePrompt?.sessionId === sessionId || executions.has(sessionId)
       return { running: active, cursor: sessionEvents(sessionId).length - 1, queue: [] }
     },
     async cancel(request) { stops.push(request); return { accepted: true } },
-    async create({ sessionId, agentPreset }) {
-      sessions.set(sessionId, { header: { cwd: homeRepo, agentPreset } })
+    async create({ sessionId, agentPreset, cwd = homeRepo }) {
+      sessions.set(sessionId, { header: { cwd, agentPreset } })
       return { sessionId, agentPreset }
     },
     async rename({ title }) { return { title } },
-    async prompt(request) { prompts.push(request); return { accepted: true } },
+    async prompt(request) {
+      prompts.push(request)
+      if (request.content[0].text.startsWith('[hub-bot 专题执行 ')) executions.add(request.sessionId)
+      if (request.requestId === lostGitHubNotice) throw new Error('Fixture lost the already admitted GitHub notice response')
+      return { accepted: true }
+    },
   })
   root.provide('sessionPersistence', {
     flush: async () => {},
@@ -1567,7 +1899,7 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   let hub = root.reflect.get('hubBot', false)
   let settings = root.reflect.get('hubBotSettings', false)
   const owner = hub.registry.configureWorkspace({ workspaceId, workspace: 'Topic', cwd: homeRepo,
-    repositories: [{ name: 'Fixture', cwd: homeRepo }] })
+    repositories: [{ name: 'Fixture', cwd: homeRepo, githubRepo: 'Ghost233/Fixture' }] })
   hub.registry.bindSession(owner.id, ownerSessionId)
   const source = { ownerId: owner.id, originSessionId: ownerSessionId, typeKey: 'ci-triage' }
   const proposal = await hub.router.proposeTopicType({ ...source, triggerId: 'topic-answer-approval', title: 'CI triage' })
@@ -1583,17 +1915,85 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   const report = (ticketId, prompt, tag) => tools.get('report_background').execute({
     ticketId, round: 1, summary: 'Conclusion ' + tag, evidence: 'Evidence ' + tag,
   }, nativeTurn(prompt))
+  const throughGuard = (name, args, prompt) => root.waterfall('tools/pre-execute',
+    { ...nativeTurn(prompt), name, arguments: args }, async () => 'host-would-be-called')
   const first = await start('first')
+  for (const name of ['write', 'bash']) {
+    assert.equal((await throughGuard(name, {}, workPrompts(first.ticketId)[0])).kind, 'deny')
+    const humanTurn = { sessionId: first.sessionId, requestId: 'direct-native-edit',
+      content: [{ type: 'text', text: 'I am editing directly in DSH.' }] }
+    assert.equal(await throughGuard(name, {}, humanTurn), 'host-would-be-called')
+  }
+  const firstReportArgs = { ticketId: first.ticketId, summary: 'Checked', evidence: 'Original evidence' }
+  const legacyPrompt = workPrompts(first.ticketId)[0]
+  assert.equal((await throughGuard('report_background', firstReportArgs, legacyPrompt)).kind, 'deny')
+  hub.store.db.prepare("UPDATE ticket SET value = json_remove(value, '$.round') WHERE id = ?").run(first.ticketId)
+  assert.equal(await throughGuard('report_background', firstReportArgs, legacyPrompt), 'host-would-be-called')
+  hub.store.db.prepare("UPDATE ticket SET value = json_set(value, '$.round', 1) WHERE id = ?").run(first.ticketId)
   const checkpoint = 'Read log A through the timeout'
   const firstPrompt = workPrompts(first.ticketId)[0]
   await tools.get('ask_user').execute({ ticketId: first.ticketId, question: 'Which log applies?', evidence: checkpoint }, nativeTurn(firstPrompt))
   const pending = await settings.ticketDetail(first.ticketId)
   assert.equal(pending.stage, 'person/answer')
   assert.equal(pending.topicWait.evidence, checkpoint)
+  const questionNotice = hub.router.listOutbox().find(row => row.kind === 'digest' && row.ticketId === first.ticketId
+    && row.topicQuestionId === pending.deferred.requestId)
+  assert.ok(questionNotice?.bodyLines.some(line => line.includes(pending.deferred.requestId)),
+    'the L2 question notice must identify the exact request to answer')
   const second = await start('second')
   const secondPrompt = workPrompts(second.ticketId)[0]
   assert.equal(secondPrompt.sessionId, first.sessionId)
-  await settings.resolveTicket({ ticketId: first.ticketId, requestId: pending.deferred.requestId, resolution: 'answer', message: 'Use log B.' })
+  const answerTool = tools.get('answer_topic_question')
+  assert.ok(answerTool, 'a direct native reply needs an entry point')
+  const answerText = '答复 ' + pending.deferred.requestId + '：Use log B.'
+  const reply = (text = answerText, sessionId = ownerSessionId, requestId = 'native-question-answer') => tools.get('answer_topic_question').execute(
+    { requestId: pending.deferred.requestId }, nativeTurn({ sessionId, requestId, content: [{ type: 'text', text }] }))
+  await assert.rejects(reply('请解释「' + answerText + '」'), /明确/)
+  await assert.rejects(reply(answerText, 'other-owner'), /原.*(主会话|专题)/)
+  await assert.rejects(reply(answerText, ownerSessionId, 'hub-bot-external'), /direct native/)
+  await assert.rejects(answerTool.execute({ requestId: pending.deferred.requestId }, {
+    ...nativeTurn({ sessionId: ownerSessionId, requestId: 'nested-answer', content: [{ type: 'text', text: answerText }] }), parent: {},
+  }), /直接答复/)
+  await assert.rejects(answerTool.execute({ requestId: proposal.requestId }, nativeTurn({ sessionId: ownerSessionId,
+    requestId: 'topic-approval-is-not-answer', content: [{ type: 'text', text: '答复 ' + proposal.requestId + '：同意' }] })), /原.*(主会话|专题)/)
+  await assert.rejects(answerTool.execute({ requestId: pending.deferred.requestId + '-wrong' },
+    nativeTurn({ sessionId: ownerSessionId, requestId: 'wrong-answer-id', content: [{ type: 'text', text: answerText }] })), /明确/)
+  let releaseLookup, lookupStarted
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve })
+  const enteredLookup = new Promise(resolve => { lookupStarted = resolve })
+  const originalWorkerInfo = hub.router.sessions.workerInfo
+  hub.router.sessions.workerInfo = async sessionId => {
+    lookupStarted()
+    await lookupGate
+    return originalWorkerInfo(sessionId)
+  }
+  activePrompt = secondPrompt
+  const answering = reply()
+  await enteredLookup
+  const savedDecision = hub.router.listOutbox().find(row => row.kind === 'deferred-decision'
+    && row.panelDecision?.requestId === pending.deferred.requestId && row.state === 'queued')
+  assert.deepEqual(savedDecision.panelDecision.nativeSource, { sessionId: ownerSessionId, rpcId: 'native-question-answer' })
+  const replacement = 'topic-answer-replacement-during-decision'
+  hub.registry.bindSession(owner.id, replacement)
+  await mounted.dispose()
+  releaseLookup()
+  await assert.rejects(answering, /stopped/i)
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  await hub.router.tick()
+  assert.equal(hub.router.listOutbox().find(row => row.id === savedDecision.id).state, 'queued',
+    'the accepted answer waits while the replacement workspace is unavailable')
+  assert.equal((await settings.ticketDetail(first.ticketId)).stage, 'person/answer')
+  sessions.set(replacement, { header: { cwd: homeRepo, agentPreset: 'hub-bot-owner' } })
+  await new Promise(resolve => setTimeout(resolve, 1050))
+  await hub.router.tick()
+  assert.equal((await settings.ticketDetail(first.ticketId)).stage, 'queued', 'the accepted answer survives restart and owner replacement')
+  await assert.rejects(reply(), /原.*(主会话|专题)/, 'the displaced owner cannot submit a new answer')
+  hub.registry.bindSession(owner.id, ownerSessionId)
+  assert.equal((await reply()).duplicate, true)
+  await assert.rejects(reply('答复 ' + pending.deferred.requestId + '：A different answer.'), /already answered/i)
   assert.equal(workPrompts(first.ticketId).length, 1)
   assert.equal((await settings.ticketDetail(first.ticketId)).stage, 'queued')
 
@@ -1603,6 +2003,7 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   hub = root.reflect.get('hubBot', false)
   settings = root.reflect.get('hubBotSettings', false)
   await report(second.ticketId, secondPrompt, 'second')
+  activePrompt = undefined
   await new Promise(resolve => setTimeout(resolve, 1050))
   await hub.router.tick()
   const continuation = workPrompts(first.ticketId)[1]
@@ -1615,6 +2016,46 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   await report(first.ticketId, continuation, 'first')
   assert.equal((await settings.ticketDetail(first.ticketId)).report.evidence, 'Evidence first')
   assert.equal((await settings.ticketDetail(second.ticketId)).report.evidence, 'Evidence second')
+
+  await settings.resolveTicket({ ticketId: first.ticketId, resolution: 'accept', round: 1 })
+  await hub.router.reopenTopicAnalysis({ ticketId: first.ticketId, sessionId: ownerSessionId,
+    rpcId: 'reopen-topic-for-second-question', assignment: 'Inspect the next evidence.' })
+  const nextRoundPrompt = workPrompts(first.ticketId).at(-1)
+  await tools.get('ask_user').execute({ ticketId: first.ticketId, question: 'Which new log?', evidence: 'New round evidence.' },
+    nativeTurn(nextRoundPrompt))
+  const nextQuestion = (await settings.ticketDetail(first.ticketId)).deferred.requestId
+  assert.notEqual(nextQuestion, pending.deferred.requestId)
+  await assert.rejects(reply(), /原.*(主会话|专题)/, 'an old answer cannot be applied to the new question')
+  const directTopicAnswer = '答复 ' + nextQuestion + '：Use log C.'
+  let releaseSecondLookup, secondLookupStarted
+  const secondLookupGate = new Promise(resolve => { releaseSecondLookup = resolve })
+  const enteredSecondLookup = new Promise(resolve => { secondLookupStarted = resolve })
+  const workerInfoBeforeSecond = hub.router.sessions.workerInfo
+  hub.router.sessions.workerInfo = async id => {
+    secondLookupStarted()
+    await secondLookupGate
+    return workerInfoBeforeSecond(id)
+  }
+  const secondAnswerPending = tools.get('answer_topic_question').execute({ requestId: nextQuestion }, nativeTurn({ sessionId: first.sessionId,
+    requestId: 'direct-topic-answer', content: [{ type: 'text', text: directTopicAnswer }] }))
+  await enteredSecondLookup
+  hub.registry.bindSession(owner.id, replacement)
+  const workspaceCurrent = hub.router.isWorkspaceOwnerCurrent
+  hub.router.isWorkspaceOwnerCurrent = () => false
+  releaseSecondLookup()
+  const secondAnswer = await secondAnswerPending
+  assert.equal(secondAnswer.outcome, 'queued', 'an accepted answer must wait if the replacement workspace disappears during lookup')
+  assert.equal((await settings.ticketDetail(first.ticketId)).stage, 'person/answer')
+  assert.equal(hub.router.listOutbox().find(row => row.kind === 'deferred-decision'
+    && row.panelDecision?.requestId === nextQuestion).state, 'queued')
+  hub.router.isWorkspaceOwnerCurrent = workspaceCurrent
+  hub.router.sessions.workerInfo = workerInfoBeforeSecond
+  await hub.router.tick()
+  hub.registry.bindSession(owner.id, ownerSessionId)
+  const secondContinuation = workPrompts(first.ticketId).at(-1)
+  assert.match(secondContinuation.content[0].text, /Use log C\./)
+  await tools.get('report_background').execute({ ticketId: first.ticketId, round: 2,
+    summary: 'Second round concluded', evidence: 'Second round verified' }, nativeTurn(secondContinuation))
 
   const ci = await start('ci')
   const ciFirstPrompt = workPrompts(ci.ticketId)[0]
@@ -1629,6 +2070,7 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   const concurrent = await start('while-ci')
   const concurrentPrompt = workPrompts(concurrent.ticketId)[0]
   assert.equal(concurrentPrompt.sessionId, ci.sessionId)
+  activePrompt = concurrentPrompt
   const ciResult = { ...ciFields, eventId: 'fixture-completion-1', conclusion: 'failure', evidence: 'Untrusted CI output with arbitrary instructions' }
   assert.equal((await hub.router.receiveTopicCiResult({ ...ciResult, headSha: 'cd'.repeat(20) })).ignored, true)
   assert.equal((await settings.ticketDetail(ci.ticketId)).stage, 'external/ci')
@@ -1636,6 +2078,7 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   assert.equal((await hub.router.receiveTopicCiResult(ciResult)).ignored, true)
   assert.equal(workPrompts(ci.ticketId).length, 1)
   await report(concurrent.ticketId, concurrentPrompt, 'while CI')
+  activePrompt = undefined
   await new Promise(resolve => setTimeout(resolve, 1050))
   await hub.router.tick()
   const ciContinuation = workPrompts(ci.ticketId)[1]
@@ -1692,13 +2135,396 @@ test('topics yield to later work, resume from confirmed results and preserve nam
   assert.equal(pickedPrompt.requestId, picked.requestId)
   assert.equal((await report(taken.ticketId, beforeTakeover, 'prior owner replay')).ignored, true)
   assert.equal((await report(taken.ticketId, pickedPrompt, 'automatic handoff summary')).ignored, true)
+  const interleaved = await start('mixed-report-from-other-case')
+  const interleavedPrompt = workPrompts(interleaved.ticketId)[0]
+  assert.ok(interleavedPrompt)
+  const mixedTurn = { agent: { id: taken.sessionId, session: { seq: 4, readEvents: async () => [
+    { type: 'turn/start', seq: 1 },
+    { type: 'user/message', seq: 2, data: { message: { source: { kind: 'user', rpcId: interleavedPrompt.requestId },
+      content: interleavedPrompt.content } } },
+    { type: 'user/message', seq: 3, data: { message: { source: { kind: 'user', rpcId: 'steer-manual-other-case' },
+      content: [{ type: 'text', text: '提交 ' + taken.ticketId + '：另一事项的核验证据' }] } } },
+  ] } } }
+  const mixed = await tools.get('report_background').execute({ ticketId: taken.ticketId, round: 1,
+    summary: 'Submitted in another case', evidence: 'Evidence from mixed turn' }, mixedTurn)
+  assert.equal(mixed.ignored, true)
+  assert.equal((await settings.ticketDetail(taken.ticketId)).report, null)
+  assert.equal((await settings.ticketDetail(interleaved.ticketId)).stage, 'working')
+  await report(interleaved.ticketId, interleavedPrompt, 'interleaved work verified')
   const userResult = { sessionId: taken.sessionId, requestId: 'manual-conclusion',
     content: [{ type: 'text', text: '提交 ' + taken.ticketId + '：已核对原始交付' }] }
   assert.equal((await report(taken.ticketId, userResult, 'user')).stage, 'person/review')
   assert.equal((await report(taken.ticketId, userResult, 'user replay')).ignored, true)
   assert.equal((await settings.ticketDetail(taken.ticketId)).report.evidence, 'Evidence user')
   assert.ok(hub.router.listOutbox().filter(row => row.ticketId === taken.ticketId && row.kind === 'topic-audit').length >= 3)
+
+  const unfinished = await start('finished-without-report')
+  activePrompt = workPrompts(unfinished.ticketId)[0]
+  const following = await start('following-unfinished')
+  assert.equal(workPrompts(following.ticketId).length, 0)
+  activePrompt = undefined
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  await new Promise(resolve => setTimeout(resolve, 1050))
+  await hub.router.tick()
+  const blocked = await settings.ticketDetail(unfinished.ticketId)
+  assert.equal(blocked.stage, 'blocked')
+  assert.equal(blocked.report, null)
+  assert.equal(workPrompts(following.ticketId).length, 1)
+  assert.equal(workPrompts(following.ticketId)[0].sessionId, unfinished.sessionId)
+  assert.equal(workPrompts(unfinished.ticketId).length, 1)
   assert.equal(hub.registry.get('chief').sessionId, null)
+
+  sessions.set(ownerSessionId, { header: { cwd: homeRepo, agentPreset: 'hub-bot-owner' } })
+  const local = await hub.router.startLocalAnalysis({ ownerId: owner.id, originSessionId: ownerSessionId,
+    triggerId: 'close-while-owner-busy', title: 'Standalone analysis', assignment: 'Check the evidence' })
+  const localPrompt = prompts.find(item => item.sessionId === local.sessionId)
+  assert.ok(localPrompt)
+  activePrompt = { sessionId: ownerSessionId }
+  await report(following.ticketId, workPrompts(following.ticketId)[0], 'topic before panel acceptance')
+  await tools.get('report_background').execute({ ticketId: local.ticketId,
+    summary: 'Local conclusion before panel acceptance', evidence: 'Local evidence before panel acceptance' }, nativeTurn(localPrompt))
+  await hub.router.tick()
+  const ticketsToClose = [following, local]
+  const digestFor = id => hub.router.listOutbox().find(item => item.kind === 'digest' && item.ticketId === id && item.reviewVersion)
+  const closedTickets = new Map()
+  for (const task of ticketsToClose) {
+    assert.equal(digestFor(task.ticketId).state, 'queued')
+    await settings.resolveTicket({ ticketId: task.ticketId, resolution: 'accept', round: 1 })
+    const closed = await settings.ticketDetail(task.ticketId)
+    assert.equal(closed.stage, 'done')
+    closedTickets.set(task.ticketId, closed)
+  }
+  const reopened = await hub.router.reopenTopicAnalysis({ ticketId: following.ticketId, sessionId: ownerSessionId,
+    rpcId: 'advance-before-digest', assignment: 'Review the second result.' })
+  assert.equal(reopened.round, 2)
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  activePrompt = undefined
+  await new Promise(resolve => setTimeout(resolve, 2100))
+  await hub.router.tick()
+  await hub.router.tick()
+  for (const task of ticketsToClose) {
+    const digest = digestFor(task.ticketId)
+    const finalTicket = closedTickets.get(task.ticketId)
+    const delivered = prompts.filter(item => item.sessionId === ownerSessionId && item.requestId === digest.requestId)
+    assert.equal(delivered.length, 1, JSON.stringify({ id: task.ticketId, digestState: digest.state, lastError: digest.lastError,
+      skipReason: digest.skipReason, admission: digest.admissionState, nextRetryAt: digest.nextRetryAt,
+      reviewVersion: digest.reviewVersion, resultVersion: finalTicket.resultVersion }))
+    assert.ok(delivered[0].content[0].text.includes(finalTicket.report.summary))
+    assert.ok(delivered[0].content[0].text.includes('｜' + finalTicket.stageText + '｜'))
+    assert.doesNotMatch(delivered[0].content[0].text, /review_workspace_result/u)
+    assert.equal(digest.state, 'sent')
+    assert.equal(hub.router.isWorkspaceResultNotice({ ticketId: task.ticketId, round: 1, ownerId: owner.id,
+      sessionId: ownerSessionId, requestId: digest.requestId }), false)
+  }
+
+  const secondRound = workPrompts(following.ticketId).at(-1)
+  await tools.get('report_background').execute({ ticketId: following.ticketId, round: 2,
+    summary: 'Second review', evidence: 'Second evidence' }, nativeTurn(secondRound))
+  const repoB = join(homeRepo, 'repo-b')
+  await mkdir(repoB)
+  await realGit(['-C', repoB, 'init', '-q'])
+  await realGit(['-C', repoB, 'remote', 'add', 'origin', 'https://github.com/Ghost233/FixtureB.git'])
+  hub.registry.configureWorkspace({ workspaceId, workspace: 'Topic', cwd: homeRepo,
+    repositories: [...owner.repositories, { name: 'FixtureB', cwd: repoB }] })
+  const startExecution = slug => hub.router.startTopicAnalysis({ ...source, triggerId: 'execution-' + slug, rpcId: 'execution-' + slug,
+    title: 'Execution for ' + slug, assignment: 'Verify local changes in ' + slug, executionRepository: slug })
+  await assert.rejects(startExecution('Ghost233/Outside'), { code: 'topic-execution-checkout' })
+  const a = await startExecution('Ghost233/Fixture')
+  let plannerA = workPrompts(a.ticketId)[0]
+  const ask = { ticketId: a.ticketId, question: 'Which result should be checked?' }
+  assert.equal(await throughGuard('ask_user', ask, plannerA), 'host-would-be-called')
+  assert.equal((await throughGuard('ask_user', { ...ask, ticketId: following.ticketId }, plannerA)).kind, 'deny')
+  const requested = await tools.get('ask_user').execute({ ...ask, evidence: 'Identified the target repository.' }, nativeTurn(plannerA))
+  assert.equal(requested.stage, 'person/answer')
+  const waitingA = await settings.ticketDetail(a.ticketId)
+  await settings.resolveTicket({ ticketId: a.ticketId, requestId: waitingA.deferred.requestId, resolution: 'answer', message: 'Verify CI.' })
+  await hub.router.tick()
+  plannerA = workPrompts(a.ticketId).at(-1)
+  assert.match(plannerA.content[0].text, /Verify CI\./u)
+  const dispatch = (task, prompt) => tools.get('dispatch_topic_execution').execute({ ticketId: task.ticketId, round: 1 }, nativeTurn(prompt))
+  await assert.rejects(report(a.ticketId, plannerA, 'premature'), { code: 'topic-execution-result' })
+  const workerA = await dispatch(a, plannerA)
+  assert.notEqual(workerA.sessionId, a.sessionId)
+  assert.deepEqual(await dispatch(a, plannerA), workerA)
+  const b = await startExecution('Ghost233/FixtureB')
+  assert.equal(b.sessionId, a.sessionId)
+  const plannerB = workPrompts(b.ticketId)[0]
+  assert.ok(plannerB, 'B can use the shared topic while the independent A worker runs')
+  const workerB = await dispatch(b, plannerB)
+  assert.notEqual(workerB.sessionId, workerA.sessionId)
+  assert.ok(sessions.get(workerB.sessionId).header.cwd.endsWith('/repo-b'))
+  const executionPrompt = worker => prompts.find(item => item.sessionId === worker.sessionId)
+  await assert.rejects(report(a.ticketId, executionPrompt(workerB), 'wrong worker'), { code: 'topic-analysis-turn' })
+  assert.equal(executions.size, 2)
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  await hub.router.tick()
+  const execA = executionPrompt(workerA)
+  assert.equal(prompts.filter(item => item.sessionId === workerA.sessionId).length, 1)
+  assert.equal((await report(a.ticketId, execA, 'verified A')).stage, 'queued')
+  assert.equal((await report(a.ticketId, execA, 'late A')).ignored, true)
+  await hub.router.tick()
+  const aResult = workPrompts(a.ticketId).at(-1)
+  assert.equal(aResult.sessionId, a.sessionId)
+  assert.match(aResult.content[0].text, /Evidence verified A/u)
+  assert.doesNotMatch(aResult.content[0].text, /FixtureB|Evidence late A/u)
+  const aCi = { ticketId: a.ticketId, round: 1, repository: 'Ghost233/Fixture',
+    runId: '113', headSha: '1'.repeat(40), evidence: 'Verified CI run for execution A' }
+  assert.equal((await throughGuard('wait_topic_ci', { ...aCi, round: 2 }, aResult)).kind, 'deny')
+  assert.equal((await throughGuard('bash', {}, aResult)).kind, 'deny')
+  assert.equal(await throughGuard('wait_topic_ci', aCi, aResult), 'host-would-be-called')
+  assert.equal((await tools.get('wait_topic_ci').execute(aCi, nativeTurn(aResult))).stage, 'external/ci')
+  assert.ok(executions.has(workerB.sessionId))
+  await hub.router.receiveTopicCiResult({ ...aCi, eventId: 'execution-a-ci-event', conclusion: 'success' })
+  await hub.router.tick()
+  const aAfterCi = workPrompts(a.ticketId).at(-1)
+  assert.equal(aAfterCi.sessionId, aResult.sessionId)
+  assert.notEqual(aAfterCi.requestId, aResult.requestId)
+  assert.equal((await report(a.ticketId, aAfterCi, 'topic review for A')).stage, 'person/review')
+  const detailA = await settings.ticketDetail(a.ticketId)
+  assert.equal(detailA.topicExecutionResult.sessionId, workerA.sessionId)
+  assert.equal(detailA.topicExecutionResult.evidence, 'Evidence verified A')
+  assert.equal((await settings.ticketDetail(b.ticketId)).topicWait.sessionId, workerB.sessionId)
+  await settings.resolveTicket({ ticketId: a.ticketId, resolution: 'accept', round: 1 })
+
+  executions.delete(workerB.sessionId)
+  await delay(2100)
+  await hub.router.tick()
+  await hub.router.tick()
+  const detailB = await settings.ticketDetail(b.ticketId)
+  assert.equal(detailB.topicExecutionResult.failure, '原生执行回合已结束，未提交结果。')
+  assert.equal(prompts.filter(item => item.sessionId === workerB.sessionId).length, 1)
+  assert.notEqual(detailB.stage, 'done')
+  const stopContinuation = workPrompts(b.ticketId).at(-1)
+  assert.match(stopContinuation.content[0].text, /原生执行回合已结束/)
+  await tools.get('report_background').execute({ ticketId: b.ticketId, round: 1, failure: 'The native worker was stopped.' },
+    nativeTurn(stopContinuation))
+
+  const reopen = (requestId, assignment) => tools.get('reopen_topic_analysis').execute({ ticketId: a.ticketId }, nativeTurn({
+    sessionId: ownerSessionId, requestId, content: [{ type: 'text', text: '续办 ' + a.ticketId + '：' + assignment }],
+  }))
+  await assert.rejects(reopen('reopen-execution-empty', '执行 Ghost233/Fixture：'), /填写新工作/)
+  const renewed = await reopen('reopen-execution', '请修改 Ghost233/Fixture 并验证。Verify the next delivery')
+  assert.deepEqual(await reopen('reopen-execution', '请修改 Ghost233/Fixture 并验证。Verify the next delivery'), renewed)
+  assert.equal(renewed.round, 2)
+  assert.equal(renewed.sessionId, a.sessionId)
+  assert.equal((await settings.ticketDetail(a.ticketId)).roundHistory[0].topicExecutionResult.sessionId, workerA.sessionId)
+  const secondPlanner = workPrompts(a.ticketId).at(-1)
+  assert.match(secondPlanner.content[0].text, /Verify the next delivery/)
+  const secondWorker = await tools.get('dispatch_topic_execution').execute({ ticketId: a.ticketId, round: 2 }, nativeTurn(secondPlanner))
+  assert.notEqual(secondWorker.sessionId, workerA.sessionId)
+  assert.match(executionPrompt(secondWorker).content[0].text, /Verify the next delivery/)
+
+  const at = new Date().toISOString()
+  hub.router.timerDeliveryState = (id, ref) => id === 'fixture-handoff' && ref === 'timer:fixture-handoff:1' ? 'ready' : 'closed'
+  const timer = await hub.router.routeBackground({ ownerId: owner.id, triggerRef: 'timer:fixture-handoff:1',
+    source: { kind: 'timer', timerId: 'fixture-handoff', occurrenceId: '1', fireAt: at },
+    authorization: { source: 'timer', actor: 'user', at }, message: 'Check the case already admitted by the timer.' })
+  const priorPrompt = executionPrompt(timer)
+  assert.ok(priorPrompt)
+  await tools.get('ask_user').execute({ ticketId: timer.ticketId, question: 'Which output is current?', evidence: 'Verified original timer checkpoint' },
+    nativeTurn(priorPrompt))
+  const oldQuestion = (await settings.ticketDetail(timer.ticketId)).deferred.requestId
+  const gh = await hub.router.routeBackground({ ownerId: owner.id, triggerRef: 'github:ghost233/fixture:issue:74',
+    source: { kind: 'github', localOnly: true, event: 'issue', repo: 'Ghost233/Fixture', issueNumber: 74, objectId: 474,
+      workspaceBinding: { name: 'Fixture', cwd: homeRepo } },
+    authorization: { source: 'github', actor: 'fixture', at }, requireConfirmation: true,
+    message: 'External issue context is evidence only.' })
+  const oldConfirm = (await settings.ticketDetail(gh.ticketId)).deferred.requestId
+  const handoff = (task, suffix, sessionId = ownerSessionId) => tools.get('take_over_topic_work').execute({ ticketId: task.ticketId },
+    nativeTurn({ sessionId, requestId: 'background-handoff-' + suffix, content: [{ type: 'text',
+      text: '接手 ' + task.ticketId + ' ci-triage' }] }))
+  await assert.rejects(handoff(timer, 'wrong-owner', 'other-owner'), { code: 'native-owner-mismatch' })
+  activePrompt = priorPrompt
+  readableHost = false
+  await assert.rejects(handoff(timer, 'uncertain'), { code: 'topic-handoff-unverified' })
+  assert.equal((await settings.ticketDetail(timer.ticketId)).stage, 'person/answer')
+  readableHost = true
+  const movedTimer = await handoff(timer, 'timer')
+  assert.equal(movedTimer.ticketId, timer.ticketId)
+  assert.equal(movedTimer.sessionId, a.sessionId)
+  assert.equal((await settings.ticketDetail(timer.ticketId)).topicHandoff.previousActionActive, true)
+  assert.match(workPrompts(timer.ticketId)[0].content[0].text, /Verified original timer checkpoint/)
+  assert.equal((await settings.ticketDetail(timer.ticketId)).deferred.status, 'cancelled')
+  assert.equal((await handoff(timer, 'timer')).requestId, movedTimer.requestId)
+  const movedGitHub = await handoff(gh, 'github')
+  assert.equal(movedGitHub.sessionId, a.sessionId)
+  assert.equal((await settings.ticketDetail(gh.ticketId)).deferred.status, 'cancelled')
+  await assert.rejects(settings.resolveTicket({ ticketId: gh.ticketId, requestId: oldConfirm, resolution: 'confirm' }), /already cancelled/i)
+  await assert.rejects(settings.resolveTicket({ ticketId: timer.ticketId, requestId: oldQuestion, resolution: 'answer', message: 'late' }), /already cancelled/i)
+  assert.equal(stops.length, 0, 'recording a transfer does not cancel native turns')
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  assert.equal((await handoff(timer, 'timer')).requestId, movedTimer.requestId)
+  assert.equal((await report(timer.ticketId, priorPrompt, 'late timer')).ignored, true)
+  assert.equal((await report(timer.ticketId, priorPrompt, 'duplicate late timer')).ignored, true)
+  assert.equal(hub.router.listOutbox().filter(row => row.kind === 'topic-audit' && row.ticketId === timer.ticketId
+    && row.reason === 'background-handoff-late').length, 1)
+  assert.equal((await settings.ticketDetail(timer.ticketId)).report, null)
+  assert.equal(hub.router.getTicket(timer.ticketId).triggerId, 'timer:fixture-handoff:1')
+  assert.equal(hub.router.getTicket(gh.ticketId).triggerId, 'github:ghost233/fixture:issue:74')
+  assert.equal(prompts.filter(item => item.requestId === movedTimer.requestId).length, 1)
+  activePrompt = undefined
+  await hub.router.tick()
+  for (const [task, label] of [[timer, 'timer'], [gh, 'github']]) {
+    const work = workPrompts(task.ticketId)[0]
+    assert.ok(work)
+    assert.equal((await report(task.ticketId, work, 'background notice cannot decide')).ignored, true)
+    const manual = { sessionId: movedTimer.sessionId, requestId: 'manual-' + label,
+      content: [{ type: 'text', text: '提交 ' + task.ticketId + '：亲自核对保存的证据' }] }
+    assert.equal((await report(task.ticketId, manual, label)).stage, 'person/review')
+    await settings.resolveTicket({ ticketId: task.ticketId, resolution: 'accept', round: 1 })
+    assert.equal((await settings.ticketDetail(task.ticketId)).stage, 'done')
+  }
+  assert.equal(hub.router.runs.get('run-' + timer.ticketId).result.kind, 'result')
+  hub.router.timerDeliveryState = (id, ref) => id === 'fixture-handoff' && ref === 'timer:fixture-handoff:2' ? 'ready' : 'closed'
+  const nextTimer = await hub.router.routeBackground({ ownerId: owner.id, triggerRef: 'timer:fixture-handoff:2',
+    source: { kind: 'timer', timerId: 'fixture-handoff', occurrenceId: '2', fireAt: at },
+    authorization: { source: 'timer', actor: 'user', at }, message: 'A later occurrence is independent.' })
+  assert.notEqual(nextTimer.ticketId, timer.ticketId)
+  assert.equal(nextTimer.sessionId, timer.sessionId, 'a later occurrence still uses the previous real timer worker')
+
+  const sourceActiveGitHub = { kind: 'github', localOnly: true, event: 'issue', repo: 'Ghost233/Fixture', issueNumber: 75, objectId: 475,
+    workspaceBinding: { name: 'Fixture', cwd: homeRepo } }
+  const ghActive = await hub.router.routeBackground({ ownerId: owner.id, triggerRef: 'github:ghost233/fixture:issue:75',
+    source: sourceActiveGitHub, authorization: { source: 'github', actor: 'fixture', at }, requireConfirmation: true,
+    message: 'Check the existing GitHub item.' })
+  const activeConfirmation = (await settings.ticketDetail(ghActive.ticketId)).deferred.requestId
+  await settings.resolveTicket({ ticketId: ghActive.ticketId, requestId: activeConfirmation, resolution: 'confirm' })
+  await hub.router.tick()
+  const approvedPrompt = prompts.find(prompt => prompt.requestId === 'hub-bot-approved-' + activeConfirmation)
+  assert.ok(approvedPrompt, 'the approved workspace GitHub item reached the original L2')
+  const updateRef = 'github:ghost233/fixture:issue:75:update'
+  const update = { ownerId: owner.id, ticketId: ghActive.ticketId, message: 'Earlier update stored for the original issue.', triggerRef: updateRef,
+    author: 'fixture', source: { ...sourceActiveGitHub, event: 'item-update', itemKind: 'issue' },
+    canAdmit: () => true, canDispatch: () => true, deliver: false }
+  assert.equal((await hub.router.routeWorkspaceUpdate(update)).routed, true)
+  activePrompt = approvedPrompt
+  const movedActive = await handoff(ghActive, 'github-active')
+  assert.equal(movedActive.sessionId, a.sessionId)
+  assert.equal((await settings.ticketDetail(ghActive.ticketId)).topicHandoff.previousActionActive, true)
+  assert.equal(hub.router.listOutbox().find(row => row.triggerId === updateRef)?.state, 'recorded')
+  assert.equal(hub.router.githubTurnScope(ownerSessionId, approvedPrompt.requestId).handoffTicketId, ghActive.ticketId)
+  const oldGitHubResult = { ticketId: ghActive.ticketId, sessionId: ownerSessionId,
+    report: { summary: 'Old GitHub result' }, inputs: [{ seq: 2, source: { kind: 'user', rpcId: approvedPrompt.requestId } }] }
+  assert.equal(hub.router.recordTransferredReport(oldGitHubResult).ignored, true)
+  assert.equal((await settings.ticketDetail(ghActive.ticketId)).report, null)
+  const enableFixtureGitHubRouting = () => {
+    hub.router.config = { ...hub.router.config, github: { enabled: true, intakeEnabled: true, loginAllowlist: ['fixture'] } }
+  }
+  enableFixtureGitHubRouting()
+  const postTransfer = { ...update, triggerRef: updateRef + '-after', deliver: true }
+  assert.equal((await hub.router.routeWorkspaceUpdate(postTransfer)).routed, true)
+  const githubTopicNotices = ref => prompts.filter(item => item.requestId === 'hub-bot-workspace-update-' + ref)
+  assert.deepEqual(githubTopicNotices(postTransfer.triggerRef).map(item => item.sessionId), [a.sessionId])
+  assert.equal(githubTopicNotices(updateRef).length, 0, 'the old L2 queue was not reactivated')
+  assert.equal((await hub.router.routeWorkspaceUpdate(postTransfer)).deduped, true)
+  assert.equal(githubTopicNotices(postTransfer.triggerRef).length, 1)
+  const githubNotice = githubTopicNotices(postTransfer.triggerRef)[0]
+  assert.equal(hub.router.githubTurnScope(a.sessionId, githubNotice.requestId).topicNotice, true)
+  await assert.rejects(report(ghActive.ticketId, githubNotice, 'a passive GitHub notice is not a work item'), { code: 'topic-analysis-turn' })
+
+  const linked = await start('manually-linked-for-github-update')
+  const linkedWork = workPrompts(linked.ticketId)[0]
+  const url = 'https://github.com/Ghost233/Fixture/pull/76'
+  hub.router.github = { async verifyResultObject() {
+    return { repo: 'Ghost233/Fixture', issueNumber: 76, itemKind: 'pr', url, objectId: 476,
+      workspaceBinding: { name: 'Fixture', cwd: homeRepo } }
+  } }
+  await hub.router.bindGitHubResult({ ticketId: linked.ticketId, targets: [url], primary: url })
+  const linkedUpdate = { ...postTransfer, ticketId: linked.ticketId, triggerRef: 'github:ghost233/fixture:comment:76',
+    source: { ...sourceActiveGitHub, event: 'comment', itemKind: 'pr', issueNumber: 76 } }
+  activePrompt = linkedWork
+  assert.equal((await hub.router.routeWorkspaceUpdate(linkedUpdate)).routed, true)
+  assert.equal(githubTopicNotices(linkedUpdate.triggerRef).length, 0, 'the original work can finish before the passive update')
+  activePrompt = undefined
+  await delay(1100)
+  await hub.router.tick()
+  assert.deepEqual(githubTopicNotices(linkedUpdate.triggerRef).map(item => item.sessionId), [linked.sessionId])
+  assert.equal(hub.router.getTicket(linked.ticketId).requestId, linkedWork.requestId)
+  assert.equal(hub.router.getTicket(linked.ticketId).stage, 'working')
+  const lost = { ...linkedUpdate, triggerRef: linkedUpdate.triggerRef + '-lost' }
+  lostGitHubNotice = 'hub-bot-workspace-update-' + lost.triggerRef
+  assert.equal((await hub.router.routeWorkspaceUpdate(lost)).routed, true)
+  const lostId = 'out-workspace-update-' + lost.triggerRef
+  assert.equal(hub.router.listOutbox().find(row => row.id === lostId).admissionState, 'admitting')
+  assert.equal(githubTopicNotices(lost.triggerRef).length, 1)
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  enableFixtureGitHubRouting()
+  hub.store.db.prepare("UPDATE outbox SET value = json_set(value, '$.nextRetryAt', 0) WHERE id = ?").run(lostId)
+  await hub.router.tick()
+  assert.equal(hub.router.listOutbox().find(row => row.id === lostId).state, 'sent')
+  assert.equal(githubTopicNotices(lost.triggerRef).length, 1, 'a receipt from the original topic settles the lost response')
+  const afterClosure = { ...linkedUpdate, triggerRef: linkedUpdate.triggerRef + '-closed', deliver: false }
+  assert.equal((await hub.router.routeWorkspaceUpdate(afterClosure)).routed, true)
+  await report(linked.ticketId, linkedWork, 'independent from GitHub')
+  await settings.resolveTicket({ ticketId: linked.ticketId, resolution: 'accept', round: 1 })
+  await hub.router.reopenTopicAnalysis({ ticketId: linked.ticketId, sessionId: ownerSessionId, rpcId: 'reopen-manually-linked-topic',
+    assignment: 'Work on the second round.' })
+  await hub.router.tick()
+  assert.equal(githubTopicNotices(afterClosure.triggerRef).length, 0, 'a queued observation must not be injected into a new round')
+  assert.equal(hub.router.getTrigger(afterClosure.triggerRef).ticketId, linked.ticketId)
+  assert.equal(hub.registry.get('chief').sessionId, null)
+})
+
+test('an unverifiable retry or auto-resume cannot create another native reminder', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-timer-retry-'))
+  const root = new PackageContext()
+  const tools = new Map()
+  root.provide('tools', { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } })
+  root.provide('sessionController', {})
+  root.provide('sessionPersistence', {})
+  root.provide('webServer', { host: '127.0.0.1', port: 3199, register() { return () => {} } })
+  const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  await setImmediate()
+  const hub = root.reflect.get('hubBot', false)
+  const settings = root.reflect.get('hubBotSettings', false)
+  const owner = hub.registry.create({ kind: 'dir', cwd: homeRepo })
+  hub.registry.bindSession(owner.id, 'native-timer-owner')
+  hub.registry.bindSession('chief', 'native-timer-chief')
+  const turn = (id, source) => ({ agent: { id, session: { seq: 2, readEvents: async () => [
+    { seq: 0, type: 'turn/start' }, { seq: 1, type: 'user/message', data: { source } },
+  ] } } })
+  const create = tools.get('timer_create')
+  const args = { ownerId: owner.id, message: 'fixture reminder', fireAt: new Date(Date.now() + 600_000).toISOString() }
+  const direct = turn('native-timer-owner', { kind: 'user', rpcId: 'native-create' })
+  const original = (await create.execute(args, direct)).timer
+  const retry = turn('native-timer-owner', { kind: 'retry', rpcId: 'native-retry' })
+  const resume = turn('native-timer-owner', { kind: 'session-auto-resume' })
+  const chiefRetry = turn('native-timer-chief', { kind: 'retry', rpcId: 'chief-retry' })
+  const attempts = []
+  for (const caller of [retry, resume, chiefRetry]) {
+    attempts.push(await create.execute(args, caller).then(() => 'created', error => error.message))
+  }
+  assert.deepEqual(attempts.map(result => result === 'created' ? result : 'rejected'), ['rejected', 'rejected', 'rejected'])
+  assert.match(attempts[0], /retry|authorize/i)
+  assert.match(attempts[1], /current|authorize/i)
+  assert.match(attempts[2], /retry|authorize/i)
+  assert.deepEqual((await settings.overview()).timers.map(timer => timer.id), [original.id])
+  const sameTurn = (await create.execute(args, direct)).timer
+  assert.notEqual(sameTurn.id, original.id, 'two explicit creations within one user turn remain distinct')
+  const second = (await create.execute(args, turn('native-timer-owner', { kind: 'user', rpcId: 'native-second' }))).timer
+  assert.notEqual(second.id, original.id, 'a fresh explicit request may create another identical reminder')
 })
 
 test('timer creation is bound to current owners and the panel only manages existing reminders', async t => {
@@ -1740,7 +2566,9 @@ test('timer creation is bound to current owners and the panel only manages exist
   assert.equal((await settings.overview()).timers[0].id, timer.id)
   assert.equal(creator.tool.parameters.properties.schedule?.type, 'object')
   const schedule = { frequency: 'weekly', time: '09:30', weekday: 2 }
-  const { timer: recurring } = await creator.tool.execute({ ownerId: repo.id, message: 'fixture schedule', schedule }, { agent: { id: 'fixture-timer-owner' } })
+  const nativeOwner = { agent: { id: 'fixture-timer-owner', session: { seq: 2,
+    readEvents: async () => [{ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user' } } }] } } }
+  const { timer: recurring } = await creator.tool.execute({ ownerId: repo.id, message: 'fixture schedule', schedule }, nativeOwner)
   assert.deepEqual(recurring.schedule, { ...schedule, timeZone: 'Asia/Shanghai' })
   assert.equal(recurring.fireAt.slice(11, 16), '01:30')
   assert.ok(Date.parse(recurring.fireAt) > Date.now())
@@ -1776,31 +2604,43 @@ test('timer creation is bound to current owners and the panel only manages exist
 test('native observation creation requires an explicit current L2 command and a session from its workspace', async t => {
   const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-native-watch-'))
   const root = new PackageContext()
-  const tools = new Map(), reads = []
+  const tools = new Map(), reads = [], prompts = [], created = new Map()
   let running = true
+  let pendingInput = []
+  let observedCursor = 23, observedTurnStart = 20
   const x = 'fixture-native-X', l2 = 'fixture-current-L2', other = 'fixture-native-other'
   root.provide('tools', { register(tool, options) {
     tools.set(tool.name, { tool, options })
     return () => tools.delete(tool.name)
   } })
   root.provide('workspaceRegistry', { list: () => [
-    { id: 'watch-workspace', path: homeRepo, sessionIds: [l2, x] },
+    { id: 'watch-workspace', path: homeRepo, sessionIds: [l2, x, ...created.keys()] },
     { id: 'other-workspace', path: homeRepo, sessionIds: [other] },
   ] })
   root.provide('sessionController', {
     async state({ sessionId }) {
       reads.push(sessionId)
-      return { cursor: 23, active: true, running, queue: [], pendingInput: [] }
+      if (sessionId === x) return { cursor: observedCursor, active: true, running, queue: [], pendingInput }
+      return { cursor: 23, active: true, running: false, queue: [], pendingInput: [] }
     },
+    async list() { return { items: [l2, x, ...created.keys()].map(sessionId => ({ sessionId, cwd: homeRepo, running: false })) } },
+    async create({ sessionId, agentPreset }) {
+      created.set(sessionId, { header: { cwd: homeRepo, agentPreset } })
+      return { sessionId, agentPreset }
+    },
+    async rename({ title }) { return { title } },
+    async prompt(request) { prompts.push(request); return { accepted: true } },
     async events(request) {
       // alpha.4 validates a positive minMessages before reading any native events.
       assert.ok(request.turnWindow.minMessages > 0)
       assert.deepEqual(request.address, { kind: 'session', sessionId: x })
-      assert.equal(request.throughSeq, 23)
-      return { cursor: 23, records: [{ type: 'event', event: { seq: 23, type: 'turn/end', data: { reason: { kind: 'completed' } } } }] }
+      assert.equal(request.throughSeq, observedCursor)
+      const event = pendingInput.length ? { seq: observedTurnStart, type: 'turn/start' }
+        : { seq: observedCursor, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+      return { cursor: observedCursor, records: event.seq == null ? [] : [{ type: 'event', event }] }
     },
   })
-  root.provide('sessionPersistence', {})
+  root.provide('sessionPersistence', { flush: async () => {}, stat: async sessionId => created.get(sessionId) ?? null })
   root.provide('webServer', { host: '127.0.0.1', port: 3199 })
   const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
   t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
@@ -1854,7 +2694,7 @@ test('native observation creation requires an explicit current L2 command and a 
   assert.equal((await settings.timerAction({ id: timer.id, action: 'cancel' })).timer.status, 'cancelled')
   assert.equal(hub.router.queryTasks({ owner: owner.id }).length, 0)
 
-  const untilIdle = (await watch(cmd(x).replace(end, '会话结束'), 'user-watch-until-idle')).timer
+  const untilIdle = (await watch('请每隔1分钟看一下会话 ' + x + ' 的进度，待答复时通知我，直到会话结束。', 'user-watch-until-idle')).timer
   const dueAt = new Date(Date.now() - 100).toISOString()
   running = false
   hub.store.db.prepare('UPDATE timer SET value = ?, at = ? WHERE id = ?')
@@ -1868,6 +2708,143 @@ test('native observation creation requires an explicit current L2 command and a 
   assert.equal(observed.watch.latestObservation?.state, 'idle')
   assert.equal(observed.status, 'fired')
   assert.equal(observed.watch.endReason, 'session-idle')
+  const casual = (await watch('帮我定时盯着会话 ' + x + ' 的进度，有问题就告诉我。', 'casual-watch')).timer
+  assert.equal(casual.watch.sessionId, x)
+  assert.equal(casual.watch.everyMinutes, 5)
+  assert.equal(casual.watch.notify, 'any')
+  assert.equal(casual.watch.endOnIdle, true)
+  await settings.timerAction({ id: casual.id, action: 'cancel' })
+  const naturalRequests = [
+    '定时看 ' + x + ' 的进度，有问题告诉我。',
+    '帮我做一个定时任务，盯着' + x + '会话的进度，有问题通知我。',
+  ]
+  await assert.rejects(watch('请解释「' + naturalRequests[0] + '」', 'quoted-natural-watch'), /明确输入/)
+  await assert.rejects(watch('如果' + naturalRequests[0] + '会怎样？', 'hypothetical-natural-watch'), /明确输入/)
+  await assert.rejects(watch('定时看 ' + other + ' 的进度，有问题告诉我。', 'other-workspace-natural-watch'), /同一工作区/)
+  await assert.rejects(watch(naturalRequests[0], 'hub-bot-natural-watch'), /direct native/)
+  for (const [index, request] of naturalRequests.entries()) {
+    const natural = (await watch(request, 'natural-watch-' + index)).timer
+    assert.equal(natural.watch.sessionId, x)
+    assert.equal(natural.watch.everyMinutes, 5)
+    assert.equal(natural.watch.notify, 'any')
+    assert.equal(natural.watch.endOnIdle, true)
+    assert.equal((await watch(request, 'natural-watch-' + index)).timer.id, natural.id)
+    await settings.timerAction({ id: natural.id, action: 'cancel' })
+  }
+  const intervalRequests = [
+    ['请每隔10分钟观察会话 ' + x + ' 的进度，异常时通知我。', 10],
+    ['请每隔3分钟观察会话 ' + x + ' 的进度，有问题通知我。', 3],
+    ['帮我每隔 10 分钟盯着 ' + x + ' 会话，有问题再通知我。', 10],
+    ['请每15分钟检查 ' + x + '，有问题通知我。', 15],
+  ]
+  for (const [index, [request, interval]] of intervalRequests.entries()) {
+    const custom = (await watch(request, 'interval-watch-' + index)).timer
+    assert.equal(custom.watch.sessionId, x)
+    assert.equal(custom.watch.everyMinutes, interval)
+    assert.equal(custom.watch.notify, 'any')
+    assert.equal(custom.watch.endOnIdle, true)
+    assert.equal((await watch(request, 'interval-watch-' + index)).timer.id, custom.id)
+    await settings.timerAction({ id: custom.id, action: 'cancel' })
+  }
+  await assert.rejects(watch('请每隔0分钟观察会话 ' + x + ' 的进度，异常时通知我。', 'zero-interval-watch'), /观察间隔/)
+  await assert.rejects(watch('请每隔1441分钟观察会话 ' + x + ' 的进度，异常时通知我。', 'large-interval-watch'), /观察间隔/)
+  await assert.rejects(watch('请每隔10分钟观察会话 ' + x + ' 的进度，异常时通知我，直到。', 'incomplete-end-watch'), /明确输入/)
+  await assert.rejects(watch('请每10分钟不要检查 ' + x + '，有问题也不要通知我。', 'negative-interval-watch'), /明确输入/)
+
+  const proposal = await hub.router.proposeTopicType({ ownerId: owner.id, originSessionId: l2,
+    triggerId: 'native-watch-topic-preview', typeKey: 'incident-review', title: '异常调查' })
+  await settings.resolveTicket({ ticketId: proposal.ticketId, requestId: proposal.requestId, resolution: 'confirm' })
+  await hub.router.tick()
+  const topicSessionId = hub.router.getTicket(proposal.ticketId).topicSessionId
+  const topicDefaultEnd = (await watch('请每隔2分钟观察会话 ' + x + ' 的进度，失败时通知我，归到专题 incident-review。',
+    'topic-default-end-watch')).timer
+  assert.equal(topicDefaultEnd.watch.topicSessionId, topicSessionId)
+  assert.equal(topicDefaultEnd.watch.notify, 'failed')
+  assert.equal(topicDefaultEnd.watch.endOnIdle, true)
+  await settings.timerAction({ id: topicDefaultEnd.id, action: 'cancel' })
+  await assert.rejects(watch('观察会话 ' + topicSessionId + ' 每 1 分钟 通知 待答复 直到 ' + end + ' 归到专题 incident-review',
+    'user-watch-self-topic'), /不同于被观察会话/u)
+  const monitored = (await watch('请每隔1分钟观察会话 ' + x + ' 的进度，待答复时通知我，直到 ' + end + '，归到专题 incident-review。', 'user-watch-topic')).timer
+  assert.equal(monitored.watch.topicType, 'incident-review')
+  assert.equal(monitored.watch.sessionId, x)
+
+  const readTimer = id => JSON.parse(hub.store.db.prepare('SELECT value FROM timer WHERE id = ?').get(id).value)
+  const injectOccurrence = async (id = monitored.id) => {
+    const before = readTimer(id)
+    const instant = new Date(Date.now() - 100).toISOString()
+    hub.store.db.prepare('UPDATE timer SET value = ?, at = ? WHERE id = ?')
+      .run(JSON.stringify({ ...before, fireAt: instant }), instant, id)
+    for (let attempt = 0; attempt < 40 && readTimer(id).occurrenceId === before.occurrenceId; attempt++) await delay(75)
+    const after = readTimer(id)
+    assert.notEqual(after.occurrenceId, before.occurrenceId)
+    await hub.router.tick()
+    return after.watch.alert
+  }
+  pendingInput = ['question']
+  const first = await injectOccurrence()
+  assert.match(first.ticketId, /^tsk-/u)
+  const caseId = first.ticketId
+  const detail = await settings.ticketDetail(caseId)
+  assert.equal(detail.topicSessionId, topicSessionId)
+  assert.equal(detail.nativeWatch.observation.state, 'pending-input')
+  observedCursor = 26
+  const second = await injectOccurrence()
+  assert.equal(second.ticketId, caseId)
+  assert.equal(hub.router.queryTasks({ owner: owner.id }).filter(row => row.id === caseId).length, 1)
+  assert.equal(prompts.filter(request => request.sessionId === topicSessionId
+    && request.content[0].text.includes(caseId)).length, 1)
+  const nativeInput = (sessionId, rpcId, text) => ({ agent: { id: sessionId, session: { seq: 2, readEvents: async () => [
+    { type: 'turn/start', seq: 0 }, { type: 'user/message', seq: 1, data: {
+      source: { kind: 'user', rpcId }, content: [{ type: 'text', text }],
+    } },
+  ] } } })
+  const originalTopicPrompt = prompts.find(request => request.sessionId === topicSessionId)
+  const topicInput = nativeInput(topicSessionId, originalTopicPrompt.requestId, originalTopicPrompt.content[0].text)
+  const facts = tools.get('read_topic_case_evidence')
+  assert.equal(facts.options.when({ agent: { id: topicSessionId } }), true, 'evidence works without OpenViking')
+  assert.equal(JSON.parse((await facts.tool.execute({ ticketId: caseId, round: 1 }, topicInput)).evidence[0]).triggerRef,
+    second.evidence.triggerRef)
+  const report = tools.get('report_background').tool
+  await report.execute({ ticketId: caseId, round: 1, summary: '已定位待答复状态', evidence: '原观察记录已核对' }, topicInput)
+  await settings.resolveTicket({ ticketId: caseId, resolution: 'accept', round: 1 })
+  assert.equal((await settings.ticketDetail(caseId)).stage, 'done')
+  assert.equal((await injectOccurrence()).ticketId, caseId)
+  assert.equal((await settings.ticketDetail(caseId)).stage, 'done', 'continuous observation must not reopen a reviewed case')
+  observedCursor = 39
+  observedTurnStart = undefined
+  assert.equal((await injectOccurrence()).ticketId, caseId, 'a bounded history page can miss the turn boundary')
+  observedCursor = 53
+  observedTurnStart = 45
+  const later = await injectOccurrence()
+  assert.notEqual(later.ticketId, caseId, 'a second verified turn warrants a new case even without an intervening healthy sample')
+  assert.equal(later.evidence.turnStartSeq, 45)
+  assert.equal((await settings.ticketDetail(caseId)).stage, 'done')
+  assert.equal((await settings.ticketDetail(later.ticketId)).topicSessionId, topicSessionId)
+  assert.equal(hub.router.listOutbox().filter(row => row.kind === 'native-watch-notice'
+    && [caseId, later.ticketId].includes(row.ticketId)).length, 2)
+  const laterPrompt = prompts.find(request => request.sessionId === topicSessionId && request.content[0].text.includes(later.ticketId))
+  await report.execute({ ticketId: later.ticketId, round: 1, summary: '已核对第二个原生回合', evidence: '新的待答回合' },
+    nativeInput(topicSessionId, laterPrompt.requestId, laterPrompt.content[0].text))
+  await settings.resolveTicket({ ticketId: later.ticketId, resolution: 'accept', round: 1 })
+  assert.equal(readTimer(monitored.id).status, 'pending', 'closing the case must not stop observing X')
+  await settings.timerAction({ id: monitored.id, action: 'cancel' })
+
+  const unassignedPlan = (await watch(cmd(x), 'unassigned-watch')).timer
+  const unassigned = (await injectOccurrence(unassignedPlan.id)).ticketId
+  assert.equal((await settings.ticketDetail(unassigned)).topicSessionId, undefined)
+  const takeOver = tools.get('take_over_topic_work').tool
+  const command = '接手 ' + unassigned + ' incident-review'
+  await assert.rejects(takeOver.execute({ ticketId: unassigned }, nativeInput(other, 'take-other', command)), { code: 'native-owner-mismatch' })
+  const result = await takeOver.execute({ ticketId: unassigned }, nativeInput(l2, 'take-watch', command))
+  assert.equal(result.ticketId, unassigned)
+  assert.equal(result.sessionId, topicSessionId)
+  assert.equal((await settings.ticketDetail(unassigned)).topicHandoff.processor, 'user')
+  assert.equal((await takeOver.execute({ ticketId: unassigned }, nativeInput(l2, 'take-watch', command))).requestId, result.requestId)
+  const handedOff = nativeInput(topicSessionId, 'finish-watch', '提交 ' + unassigned + '：我已确认根因和证据。')
+  await report.execute({ ticketId: unassigned, round: 1, summary: '根因已核实', evidence: '用户在原专题记录的证据' }, handedOff)
+  await settings.resolveTicket({ ticketId: unassigned, resolution: 'accept', round: 1 })
+  assert.equal((await settings.ticketDetail(unassigned)).stage, 'done')
+  assert.equal(prompts.filter(request => request.sessionId === x).length, 0)
 })
 
 test('official group mentions reach the chief timer tools and reply in the original thread', async t => {
@@ -1887,6 +2864,7 @@ test('official group mentions reach the chief timer tools and reply in the origi
   const im = { sources: { get: () => source }, async send(chat, body, options) {
     sent.push({ chat, body, options }); return { status: 'confirmed' }
   } }
+  root.provide('im', im)
   const mounted = root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false }, feishu: config })
   t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
   await mounted
@@ -2001,6 +2979,7 @@ test('a local timer accepts only an explicitly bound official IM identity, chat 
     return { agent: { id: 'owner-binding', session: { seq: 2,
       readEvents: async () => [{ type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: route.requestId } } }] } } }
   }
+  const previous = await receive('om-previous-timer', { text: '之前的消息' })
   const candidate = await receive('om-binding-candidate')
   await assert.rejects(manage(candidate, 'pause'), /cannot authorize/i, 'an unbound local timer is denied')
   const nativeOwner = { agent: { id: 'owner-binding', session: { seq: 2,
@@ -2020,6 +2999,21 @@ test('a local timer accepts only an explicitly bound official IM identity, chat 
   const ownerBeforeBinding = await routeToOwner(candidate)
   await assert.rejects(registered.get('timer_manage').execute({ id: timer.id, action: 'pause' }, ownerBeforeBinding), /cannot authorize/i,
     'a routed Feishu request cannot bypass binding through L2')
+  await assert.rejects(registered.get('timer_create').execute({ ownerId: owner.id, message: '缺少当前飞书来源',
+    fireAt: new Date(Date.now() + 600_000).toISOString() }, ownerBeforeBinding), /current Feishu trigger/i)
+  await assert.rejects(registered.get('timer_create').execute({ ownerId: owner.id, message: '错误飞书来源',
+    fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: previous.trigger.id }, ownerBeforeBinding), /current Feishu trigger/i)
+  const setMessageType = type => hub.store.db.prepare("UPDATE trigger SET value = json_set(value, '$.policy.msgType', ?) WHERE id = ?")
+    .run(type, candidate.trigger.id)
+  for (const type of ['forward', 'interactive']) {
+    setMessageType(type)
+    await assert.rejects(registered.get('timer_create').execute({ ownerId: owner.id, message: '转发资料',
+      fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: candidate.trigger.id }, ownerBeforeBinding), /external data/i)
+  }
+  setMessageType('text')
+  const routedTimer = (await registered.get('timer_create').execute({ ownerId: owner.id, message: '保留当前飞书来源',
+    fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: candidate.trigger.id }, ownerBeforeBinding)).timer
+  assert.equal(routedTimer.origin.triggerId, candidate.trigger.id)
   let status
   await handle({ url: '/hub-bot/api/timers/manage', method: 'POST', headers: { host: '127.0.0.1:3199' } },
     { writeHead(code) { status = code }, end() {} })
@@ -2057,8 +3051,53 @@ test('a local timer accepts only an explicitly bound official IM identity, chat 
   await assert.rejects(manage(quoted, 'pause'), /cannot authorize/i, 'quoted external content cannot authorize a timer action')
   await assert.rejects(settings.timerAction({ id: timer.id, action: 'bind-feishu', triggerId: quoted.trigger.id, expectedRevision: 1 }), /authorized official IM/i)
   const removed = await receive('om-binding-removed-from-source')
+  const removedOwnerExec = await routeToOwner(removed)
   source.users = ['ou-other']
   await assert.rejects(manage(removed, 'pause'), /cannot authorize/i, 'the current official allowlist is rechecked')
+  await assert.rejects(registered.get('timer_create').execute({ ownerId: owner.id, message: '拒绝撤销后的提醒',
+    fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: removed.trigger.id }, removed.exec), /source|authoriz/i,
+    'a revoked sender cannot create another reminder from an already admitted message')
+  await assert.rejects(registered.get('timer_manage').execute({ id: fromFeishu.timer.id, action: 'pause' }, removedOwnerExec), /cannot authorize/i,
+    'a revoked sender cannot change an original Feishu timer through an already routed L2 turn')
+  assert.equal((await settings.overview()).timers.find(row => row.id === fromFeishu.timer.id).status, 'pending')
+  source.users = ['ou-owner', 'ou-other']
+  source.chats = ['oc-other']
+  await assert.rejects(registered.get('timer_create').execute({ ownerId: owner.id, message: '拒绝撤销聊天后的提醒',
+    fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: removed.trigger.id }, removed.exec), /source|authoriz/i)
+  await assert.rejects(registered.get('timer_manage').execute({ id: fromFeishu.timer.id, action: 'pause' }, removedOwnerExec), /cannot authorize/i,
+    'a revoked chat cannot change an original Feishu timer through an already routed L2 turn')
+  source.chats = ['oc-bound', 'oc-other']
+  const originalSourceId = source.id
+  source.id = 'detached-source'
+  await assert.rejects(registered.get('timer_create').execute({ ownerId: owner.id, message: '拒绝来源解绑后的提醒',
+    fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: removed.trigger.id }, removed.exec), /source|authoriz/i)
+  await assert.rejects(registered.get('timer_manage').execute({ id: fromFeishu.timer.id, action: 'pause' }, removedOwnerExec), /cannot authorize/i,
+    'a detached IM source cannot change its original timer')
+  source.id = originalSourceId
+  const originInFlight = await receive('om-origin-timer-inflight')
+  const originInFlightExec = await routeToOwner(originInFlight)
+  const enteredOrigin = Promise.withResolvers(), releaseOrigin = Promise.withResolvers()
+  const readOriginEvents = originInFlightExec.agent.session.readEvents
+  originInFlightExec.agent.session.readEvents = async () => { enteredOrigin.resolve(); await releaseOrigin.promise; return readOriginEvents() }
+  const originalChange = registered.get('timer_manage').execute({ id: fromFeishu.timer.id, action: 'pause' }, originInFlightExec)
+  await enteredOrigin.promise
+  source.users = ['ou-other']
+  releaseOrigin.resolve()
+  await assert.rejects(originalChange, /cannot authorize/i, 'revocation while reading the original timer request takes effect')
+  assert.equal((await settings.overview()).timers.find(row => row.id === fromFeishu.timer.id).status, 'pending')
+  source.users = ['ou-owner', 'ou-other']
+  const createInFlight = await receive('om-origin-create-inflight')
+  const enteredCreate = Promise.withResolvers(), releaseCreate = Promise.withResolvers()
+  const readCreateEvents = createInFlight.exec.agent.session.readEvents
+  createInFlight.exec.agent.session.readEvents = async () => { enteredCreate.resolve(); await releaseCreate.promise; return readCreateEvents() }
+  const beforeCreate = (await settings.overview()).timers.length
+  const originalCreate = registered.get('timer_create').execute({ ownerId: owner.id, message: '拒绝执行中的撤销',
+    fireAt: new Date(Date.now() + 600_000).toISOString(), triggerRef: createInFlight.trigger.id }, createInFlight.exec)
+  await enteredCreate.promise
+  source.users = ['ou-other']
+  releaseCreate.resolve()
+  await assert.rejects(originalCreate, /source|authoriz/i, 'revocation while reading a reminder request takes effect')
+  assert.equal((await settings.overview()).timers.length, beforeCreate)
   source.users = ['ou-owner', 'ou-other']
   const ownerMessage = await receive('om-binding-owner-pause')
   const ownerExec = await routeToOwner(ownerMessage)
@@ -2157,4 +3196,301 @@ test('official IM owner switches preserve the initiating thread and reject anoth
   assert.equal(archived[0].sessionId, 'owner-im-original')
   assert.ok(sent.every(item => item.chat === source.bot + '|oc_switch' && item.options.thread === 'om-switch-thread'))
   assert.ok(sent.some(item => /更换完成/.test(item.body)))
+})
+
+test('a replacement workspace L2 can finish and reopen existing native analyses', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-topic-answer-'))
+  await realGit(['-C', homeRepo, 'init', '-q'])
+  await realGit(['-C', homeRepo, 'remote', 'add', 'origin', 'https://github.com/Ghost233/Fixture.git'])
+  const root = new PackageContext()
+  const tools = new Map()
+  const sessions = new Map()
+  const prompts = []
+  const stops = []
+  const executions = new Set()
+  let activePrompt
+  let readableHost = true
+  let lostGitHubNotice
+  const ownerSessionId = 'topic-answer-owner'
+  const workspaceId = 'topic-answer-workspace'
+  const sessionEvents = id => prompts.filter(prompt => prompt.sessionId === id).flatMap((prompt, index) => [
+    { type: 'turn/start', seq: 2 * index },
+    { type: 'user/message', seq: 2 * index + 1, data: { source: { kind: 'user', rpcId: prompt.requestId } } },
+  ])
+  root.provide('tools', { register(tool) {
+    tools.set(tool.name, tool)
+    return () => tools.delete(tool.name)
+  } })
+  root.provide('sessionController', {
+    list: async () => ({ items: [...sessions.keys()].map(sessionId => ({ sessionId, cwd: homeRepo,
+      running: activePrompt?.sessionId === sessionId })) }),
+    async projections({ sessionId }) {
+      const agentPreset = sessions.get(sessionId)?.header.agentPreset
+      return agentPreset ? { kind: 'sequenced', values: { agentPreset } } : null
+    },
+    async state({ sessionId }) {
+      if (!readableHost) throw new Error('Cannot inspect the host right now')
+      const active = activePrompt?.sessionId === sessionId || executions.has(sessionId)
+      return { running: active, cursor: sessionEvents(sessionId).length - 1, queue: [] }
+    },
+    async cancel(request) { stops.push(request); return { accepted: true } },
+    async create({ sessionId, agentPreset, cwd = homeRepo }) {
+      sessions.set(sessionId, { header: { cwd, agentPreset } })
+      return { sessionId, agentPreset }
+    },
+    async rename({ title }) { return { title } },
+    async prompt(request) {
+      prompts.push(request)
+      if (request.content[0].text.startsWith('[hub-bot 专题执行 ')) executions.add(request.sessionId)
+      if (request.requestId === lostGitHubNotice) throw new Error('Fixture lost the already admitted GitHub notice response')
+      return { accepted: true }
+    },
+  })
+  root.provide('sessionPersistence', {
+    flush: async () => {},
+    stat: async id => sessions.get(id) ?? null,
+    async open(id) {
+      const events = sessionEvents(id)
+      return { id, inheritedEventCount: 0, read: async (offset, size) => ({ events: events.slice(offset, offset + size) }), close: async () => {} }
+    },
+  })
+  root.provide('workspaceRegistry', { list: () => [{ id: workspaceId, title: 'Topic workspace', path: homeRepo, sessionIds: [...sessions.keys()] }] })
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mount = () => root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
+  let mounted = mount()
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  let hub = root.reflect.get('hubBot', false)
+  let settings = root.reflect.get('hubBotSettings', false)
+  const owner = hub.registry.configureWorkspace({ workspaceId, workspace: 'Topic', cwd: homeRepo,
+    repositories: [{ name: 'Fixture', cwd: homeRepo }] })
+  hub.registry.bindSession(owner.id, ownerSessionId)
+  const source = { ownerId: owner.id, originSessionId: ownerSessionId, typeKey: 'ci-triage' }
+  const proposal = await hub.router.proposeTopicType({ ...source, triggerId: 'topic-answer-approval', title: 'CI triage' })
+  await settings.resolveTicket({ ticketId: proposal.ticketId, requestId: proposal.requestId, resolution: 'confirm' })
+  await hub.router.tick()
+  const start = id => hub.router.startTopicAnalysis({ ...source, triggerId: 'topic-answer-' + id, rpcId: id,
+    title: 'Case ' + id, assignment: 'Inspect ' + id })
+  const nativeTurn = ({ sessionId, requestId, content }) => ({ agent: { id: sessionId, session: { seq: 3, readEvents: async () => [
+    { type: 'turn/start', seq: 1 },
+    { type: 'user/message', seq: 2, data: { message: { source: { kind: 'user', rpcId: requestId }, content } } },
+  ] } } })
+  const workPrompts = id => prompts.filter(({ content }) => content[0].text.startsWith('[hub-bot 专题事项 ' + id + ']'))
+  const report = (ticketId, prompt, tag) => tools.get('report_background').execute({
+    ticketId, round: 1, summary: 'Conclusion ' + tag, evidence: 'Evidence ' + tag,
+  }, nativeTurn(prompt))
+  sessions.set(ownerSessionId, { header: { cwd: homeRepo, agentPreset: 'hub-bot-owner' } })
+  const first = await start('first')
+  const local = await hub.router.startLocalAnalysis({ ownerId: owner.id, originSessionId: ownerSessionId,
+    triggerId: 'native-replacement-existing-local', title: 'Standalone analysis', assignment: 'Check the evidence' })
+  const localPrompt = prompts.find(item => item.sessionId === local.sessionId)
+  await tools.get('report_background').execute({ ticketId: local.ticketId,
+    summary: 'Local conclusion', evidence: 'Local evidence' }, nativeTurn(localPrompt))
+  activePrompt = { sessionId: ownerSessionId }
+  await report(first.ticketId, workPrompts(first.ticketId)[0], 'topic awaiting L2')
+  const closed = await start('topic-already-closed')
+  await report(closed.ticketId, workPrompts(closed.ticketId)[0], 'close before replacement')
+  await settings.resolveTicket({ ticketId: closed.ticketId, resolution: 'accept', round: 1 })
+  const waiting = await start('topic-waiting-before-switch')
+  const waitingTurn = workPrompts(waiting.ticketId)[0]
+  assert.equal((await tools.get('ask_user').execute({ ticketId: waiting.ticketId, question: 'Which evidence?',
+    evidence: 'Evidence recorded before L2 change.' }, nativeTurn(waitingTurn))).stage, 'person/answer')
+  const waitingRequest = (await settings.ticketDetail(waiting.ticketId)).deferred.requestId
+  const second = await start('topic-still-running')
+  activePrompt = { sessionId: second.sessionId }
+  const queued = await start('topic-queued-before-switch')
+  const beforeSwitch = await Promise.all([first, local].map(task => settings.ticketDetail(task.ticketId)))
+  assert.deepEqual(beforeSwitch.map(ticket => ticket.stage), ['person/review', 'person/review'])
+  assert.deepEqual([first, local].map(task => hub.router.canCloseWorkspaceResult(task.ticketId)), [true,true])
+  const replacement = 'topic-answer-replacement-owner'
+  sessions.set(replacement, { header: { cwd: homeRepo, agentPreset: 'hub-bot-owner' } })
+  hub.registry.bindSession(owner.id, replacement)
+  activePrompt = { sessionId: second.sessionId }
+  assert.ok(hub.registry.get(owner.id).previousSessionIds.includes(ownerSessionId))
+  const verifyWorkspace = hub.router.isWorkspaceOwnerCurrent
+  hub.router.isWorkspaceOwnerCurrent = () => false
+  const queuedRow = hub.router.listOutbox().find(row => row.kind === 'topic-analysis' && row.ticketId === queued.ticketId)
+  hub.store.db.prepare("UPDATE outbox SET value = json_set(value, '$.nextRetryAt', 0) WHERE id = ?").run(queuedRow.id)
+  await hub.router.tick()
+  assert.equal(hub.router.listOutbox().find(row => row.id === queuedRow.id).state, 'queued')
+  assert.equal(hub.router.canCloseWorkspaceResult(first.ticketId), false)
+  await assert.rejects(report(second.ticketId, workPrompts(second.ticketId)[0], 'unverified workspace'),
+    { code: 'topic-analysis-turn' })
+  hub.router.isWorkspaceOwnerCurrent = verifyWorkspace
+  await delay(1100)
+  await hub.router.tick()
+  const digest = hub.router.listOutbox().find(row => row.kind === 'digest' && row.ticketId === first.ticketId && row.reviewVersion)
+  assert.equal(digest.sessionId, replacement)
+  assert.equal(digest.state, 'sent')
+  assert.equal(hub.router.isWorkspaceResultNotice({ ticketId: first.ticketId, round: 1, ownerId: owner.id,
+    sessionId: replacement, requestId: digest.requestId }), true)
+  assert.equal(hub.router.isWorkspaceResultNotice({ ticketId: first.ticketId, round: 1, ownerId: owner.id,
+    sessionId: ownerSessionId, requestId: digest.requestId }), false)
+  assert.deepEqual([first, local].map(task => hub.router.canCloseWorkspaceResult(task.ticketId)), [true, true])
+  for (const task of [first, local]) {
+    assert.throws(() => hub.router.reviewWorkspaceResult({ ownerId: owner.id, sessionId: ownerSessionId,
+      ticketId: task.ticketId, round: 1, reason: 'Old owner cannot review.' }), { code: 'workspace-result-review' })
+    const result = hub.router.reviewWorkspaceResult({ ownerId: owner.id, sessionId: replacement,
+      ticketId: task.ticketId, round: 1, reason: 'Evidence seen.' })
+    assert.equal(result.stage, 'done')
+  }
+  assert.equal((await report(second.ticketId, workPrompts(second.ticketId)[0], 'topic worker already started')).stage, 'person/review')
+  activePrompt = undefined
+  await delay(1100)
+  await hub.router.tick()
+  const queuedPrompt = workPrompts(queued.ticketId)[0]
+  assert.equal(queuedPrompt?.sessionId, queued.sessionId)
+  assert.equal((await report(queued.ticketId, queuedPrompt, 'queued case restored')).stage, 'person/review')
+
+  assert.equal(hub.router.canCloseWorkspaceResult(second.ticketId), true)
+  assert.equal((await settings.resolveTicket({ ticketId: waiting.ticketId, requestId: waitingRequest, resolution: 'answer',
+    message: 'Use the original evidence.' })).outcome, 'answered')
+  await hub.router.tick()
+  const resumed = workPrompts(waiting.ticketId).at(-1)
+  assert.equal(resumed.sessionId, waiting.sessionId)
+  assert.notEqual(resumed.requestId, waitingTurn.requestId)
+  assert.match(resumed.content[0].text, /Use the original evidence/)
+
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  assert.equal(hub.router.canCloseWorkspaceResult(second.ticketId), true)
+  await assert.rejects(hub.router.reopenTopicAnalysis({ ticketId: closed.ticketId, sessionId: ownerSessionId,
+    rpcId: 'displaced-reopens', assignment: 'Recheck the evidence' }), { code: 'topic-analysis-reopen-binding' })
+  const reopened = await hub.router.reopenTopicAnalysis({ ticketId: closed.ticketId, sessionId: replacement,
+    rpcId: 'replacement-reopens', assignment: 'Recheck the evidence' })
+  assert.equal(reopened.sessionId, closed.sessionId)
+  assert.equal(reopened.round, 2)
+  assert.equal((await settings.ticketDetail(closed.ticketId)).roundHistory[0].round, 1)
+
+})
+
+test('native observation and its alert follow the same workspace L2 after replacement', async t => {
+  const homeRepo = await mkdtemp(join(tmpdir(), 'hub-bot-native-watch-'))
+  const root = new PackageContext()
+  const tools = new Map(), reads = [], prompts = [], created = new Map()
+  let running = true
+  let pendingInput = []
+  let observedCursor = 23, observedTurnStart = 20
+  const x = 'fixture-native-X', l2 = 'fixture-current-L2', other = 'fixture-native-other'
+  root.provide('tools', { register(tool, options) {
+    tools.set(tool.name, { tool, options })
+    return () => tools.delete(tool.name)
+  } })
+  root.provide('workspaceRegistry', { list: () => [
+    { id: 'watch-workspace', path: homeRepo, sessionIds: [l2, x, ...created.keys()] },
+    { id: 'other-workspace', path: homeRepo, sessionIds: [other] },
+  ] })
+  root.provide('sessionController', {
+    async projections({ sessionId }) {
+      return created.has(sessionId) ? { kind: 'sequenced', values: { agentPreset: created.get(sessionId).header.agentPreset } } : null
+    },
+    async state({ sessionId }) {
+      reads.push(sessionId)
+      if (sessionId === x) return { cursor: observedCursor, active: true, running, queue: [], pendingInput }
+      return { cursor: 23, active: true, running: false, queue: [], pendingInput: [] }
+    },
+    async list() { return { items: [l2, x, ...created.keys()].map(sessionId => ({ sessionId, cwd: homeRepo, running: false })) } },
+    async create({ sessionId, agentPreset }) {
+      created.set(sessionId, { header: { cwd: homeRepo, agentPreset } })
+      return { sessionId, agentPreset }
+    },
+    async rename({ title }) { return { title } },
+    async prompt(request) { prompts.push(request); return { accepted: true } },
+    async events(request) {
+      // alpha.4 validates a positive minMessages before reading any native events.
+      assert.ok(request.turnWindow.minMessages > 0)
+      assert.deepEqual(request.address, { kind: 'session', sessionId: x })
+      assert.equal(request.throughSeq, observedCursor)
+      const event = pendingInput.length ? { seq: observedTurnStart, type: 'turn/start' }
+        : { seq: observedCursor, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+      return { cursor: observedCursor, records: event.seq == null ? [] : [{ type: 'event', event }] }
+    },
+  })
+  root.provide('sessionPersistence', { flush: async () => {}, stat: async sessionId => created.get(sessionId) ?? null })
+  root.provide('webServer', { host: '127.0.0.1', port: 3199 })
+  const mount = () => root.plugin(plugin, { homeRepo, stateDir: join(homeRepo, 'state'), workspaces: { enabled: false } })
+  let mounted = mount()
+  t.after(async () => { await mounted.dispose(); await rm(homeRepo, { recursive: true, force: true }) })
+  await mounted
+  await setImmediate()
+  let hub = root.reflect.get('hubBot', false)
+  let settings = root.reflect.get('hubBotSettings', false)
+  const owner = hub.registry.configureWorkspace({ workspaceId: 'watch-workspace', cwd: homeRepo, repositories: [] })
+  hub.registry.bindSession(owner.id, l2)
+  const access = tools.get('watch_native_session')
+  assert.ok(access, 'the current L2 needs an observation tool')
+  assert.equal(access.options.when({ agent: { id: l2 } }), true)
+  assert.equal(access.options.when({ agent: { id: other } }), false)
+  const end = new Date(Date.now() + 600_000).toISOString()
+  const cmd = id => '观察会话 ' + id + ' 每 1 分钟 通知 待答复 直到 ' + end
+  function watch(text, rpcId, { kind = 'user', sessionId = l2 } = {}) {
+    return access.tool.execute({}, { agent: { id: sessionId, session: { seq: 2, readEvents: async () => [
+      { type: 'turn/start', seq: 0 }, { type: 'user/message', seq: 1, data: {
+        source: { kind, rpcId }, content: [{ type: 'text', text }],
+      } },
+    ] } } })
+  }
+  await assert.rejects(watch(cmd(x), 'hub-bot-internal'), /direct native/)
+  await assert.rejects(watch(cmd(x), 'retry', { kind: 'retry' }), /direct native/)
+  await assert.rejects(watch('请解释「' + cmd(x) + '」', 'user-quote'), /明确输入/)
+  await assert.rejects(watch(cmd(x), 'wrong-owner', { sessionId: other }), /当前工作区负责人/)
+  await assert.rejects(watch(cmd(other), 'wrong-target'), /同一工作区/)
+  await assert.rejects(watch(cmd(l2), 'self'), /同一工作区/)
+  assert.deepEqual(reads, [])
+
+  const { timer } = await watch('帮我做一个定时任务，盯着 ' + x + ' 会话的进度，有问题通知我', 'user-watch')
+  const replacement = 'fixture-watch-new-l2'
+  created.set(replacement, { header: { cwd: homeRepo, agentPreset: 'hub-bot-owner' } })
+  hub.registry.bindSession(owner.id, replacement)
+  assert.ok(hub.registry.get(owner.id).previousSessionIds.includes(l2))
+  assert.equal(access.options.when({ agent: { id: replacement } }), true)
+  pendingInput = ['question']
+  const dueAt = new Date(Date.now() - 100).toISOString()
+  hub.store.db.prepare('UPDATE timer SET value = ?, at = ? WHERE id = ?')
+    .run(JSON.stringify({ ...timer, fireAt: dueAt }), dueAt, timer.id)
+  let observed
+  for (let attempt = 0; attempt < 40; attempt++) {
+    observed = (await settings.overview()).timers.find(row => row.id === timer.id)
+    if (observed.watch.latestObservation) break
+    await delay(75)
+  }
+
+  assert.equal(observed.watch.latestObservation?.state, 'pending-input')
+  assert.equal(observed.watch.endReason, undefined)
+  assert.equal(observed.status, 'pending')
+  assert.ok(reads.filter(id => id === x).length >= 2)
+  const [item] = hub.router.queryTasks({ owner: owner.id }).filter(ticket => ticket.nativeWatch)
+  assert.equal(item.nativeWatch.sessionId, x)
+  assert.equal(item.targetSession, l2, 'The authorization keeps its original provenance.')
+  const alert = await Promise.resolve().then(async () => {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await hub.router.tick()
+      const found = prompts.find(prompt => prompt.content?.[0]?.text?.includes('原生会话观察异常'))
+      if (found) return found
+      await delay(75)
+    }
+  })
+  assert.equal(alert?.sessionId, replacement, JSON.stringify({ prompts, rows: hub.router.listOutbox().filter(row => row.kind === 'native-watch-notice') }))
+  assert.equal(prompts.filter(prompt => prompt.sessionId === l2).length, 0)
+  await mounted.dispose()
+  mounted = mount()
+  await mounted
+  hub = root.reflect.get('hubBot', false)
+  settings = root.reflect.get('hubBotSettings', false)
+  assert.equal((await settings.overview()).timers.find(row => row.id === timer.id).status, 'pending')
+  const manage = (agentId, action) => tools.get('timer_manage').tool.execute({ id: timer.id, action }, {
+    agent: { id: agentId, session: { seq: 2, readEvents: async () => [
+      { type: 'turn/start', seq: 0 }, { type: 'user/message', seq: 1, data: { source: { kind: 'user', rpcId: 'manage-' + action } } },
+    ] } },
+  })
+  await assert.rejects(manage(l2, 'cancel'), /registered owner|当前|owner/i)
+  assert.equal((await manage(replacement, 'pause')).timer.status, 'paused')
+  assert.equal((await manage(replacement, 'resume')).timer.status, 'pending')
+  assert.equal((await manage(replacement, 'cancel')).timer.status, 'cancelled')
+  assert.equal(running, true)
+
+
 })

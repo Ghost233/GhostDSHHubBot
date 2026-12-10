@@ -1,4 +1,8 @@
 const MARKER_PREFIX = 'hub-bot-steer-marker-'
+// A live native turn outlasts a Hub plugin reload. Keep only its proposal,
+// weakly keyed by that exact Agent object, so the new hook can verify its next step.
+const PROPOSALS = Symbol.for('dsh-hub-bot.native-steer-proposals')
+const proposals = globalThis[PROPOSALS] ??= new WeakMap()
 
 const isMarker = message => message.source?.kind === 'runtime-context' && message.id?.startsWith(MARKER_PREFIX)
 
@@ -21,13 +25,21 @@ export function hasSteerModelResponse(stream) {
 
 /** Attach one-shot commands to native step proposals without storing their text in a DSH inbox. */
 export function installNativeSteer(ctx, { agents, activeTurnOf }) {
-  const proposals = new WeakMap()
   const pending = new Map()
   const logger = ctx.logger
+  const hook = {}
+  const stepStartSeq = agent => {
+    try { return agents?.turnBoundaryOf?.(agent.session)?.lastStepStartSeq } catch { return undefined }
+  }
 
   function nextStep(active) {
     const proposal = proposals.get(active?.agent)
     if (!proposal || proposal.turn !== active.turn || proposal.signal.aborted) return undefined
+    if (proposal.hook !== hook) {
+      if (!proposal.requestStarted || !proposal.activeStream || !Number.isSafeInteger(proposal.stepStartSeq)
+        || stepStartSeq(active.agent) !== proposal.stepStartSeq) return undefined
+      return proposal.step + 1
+    }
     if (proposal.open) return proposal.step
     if (proposal.requestStarted) return proposal.step + 1
   }
@@ -68,7 +80,7 @@ export function installNativeSteer(ctx, { agents, activeTurnOf }) {
   })
 
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
-    const proposal = { turn, step, signal, open: true, requestStarted: false }
+    const proposal = { turn, step, signal, hook, open: true, requestStarted: false }
     proposals.set(agent, proposal)
     let decision
     try { decision = await next() } finally { proposal.open = false }
@@ -94,6 +106,9 @@ export function installNativeSteer(ctx, { agents, activeTurnOf }) {
     const proposal = proposals.get(agent)
     if (!proposal || proposal.open || options.purpose !== undefined || options.signal !== proposal.signal) return next()
     proposal.requestStarted = true
+    proposal.stepStartSeq = stepStartSeq(agent)
+    const streamToken = {}
+    proposal.activeStream = streamToken
     const matched = []
     for (const command of pending.get(agent)?.values() ?? []) {
       // Even a retry of the previous step is another model request and can
@@ -102,19 +117,24 @@ export function installNativeSteer(ctx, { agents, activeTurnOf }) {
         && options.messages.some(message => isWorkspaceSteerMessage(message, command.requestId, command.text))) matched.push(command)
       retire(agent, command)
     }
-    const stream = next()
-    if (!matched.length) return stream
+    let stream
+    try { stream = next() } catch (error) {
+      if (proposal.activeStream === streamToken) proposal.activeStream = undefined
+      throw error
+    }
     return (async function* () {
-      for await (const chunk of stream) {
-        if (matched.length && !proposal.signal.aborted && modelResponded(chunk)) {
-          for (const command of matched.splice(0)) {
-            try { command.recordConsumption({ status: 'consumed', step: proposal.step }) } catch {
-              // The durable Assistant event can still settle a lost live receipt.
+      try {
+        for await (const chunk of stream) {
+          if (matched.length && !proposal.signal.aborted && modelResponded(chunk)) {
+            for (const command of matched.splice(0)) {
+              try { command.recordConsumption({ status: 'consumed', step: proposal.step }) } catch {
+                // The durable Assistant event can still settle a lost live receipt.
+              }
             }
           }
+          yield chunk
         }
-        yield chunk
-      }
+      } finally { if (proposal.activeStream === streamToken) proposal.activeStream = undefined }
     })()
   }, { global: true })
 
@@ -129,6 +149,7 @@ export function installNativeSteer(ctx, { agents, activeTurnOf }) {
     steerActiveTurn(command) {
       const active = activeTurnOf(command.sessionId)
       if (!active || active.startSeq !== command.startSeq || active.turn !== command.turn || nextStep(active) !== command.step
+        || !Number.isSafeInteger(command.captureSeq) || active.agent.session.seq !== command.captureSeq
         || typeof active.agent.inject !== 'function' || !command.isCurrent()) return { accepted: false }
       const agent = active.agent
       let commands = pending.get(agent)

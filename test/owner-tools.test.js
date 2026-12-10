@@ -275,6 +275,10 @@ test('a native L2 proposal opens one titled workspace session only after the ori
     assert.deepEqual(await list(), { topics: [] })
     const decision = { ticketId: proposal.ticketId, requestId: proposal.requestId, decision: 'approve' }
     await assert.rejects(f.router.resolveDeferred({ ...decision, channel: 'feishu', actor: 'user' }), /authenticated panel/)
+    const nativeSource = { sessionId: f.owner.sessionId, rpcId: 'native-topic-approval' }
+    await assert.rejects(f.router.resolveDeferred({ ...decision, channel: 'native-topic', nativeSource }), /原.*(主会话|专题)/)
+    await assert.rejects(f.router.resolveDeferred({ ...decision, decision: 'answer', text: '同意', channel: 'native-topic', nativeSource }),
+      /原.*(主会话|专题)/)
     await assert.rejects(f.router.routeToOwner({ ownerId: f.owner.id, ticketId: proposal.ticketId,
       resolution: 'confirm', message: '确认' }), /deferred request ID/)
     assert.equal(created.size, 0)
@@ -1160,6 +1164,22 @@ function observedNumbers(value, out = new Set()) {
   return out
 }
 
+test('an existing L2 tool resolves the current Hub after the root plugin is replaced', async () => {
+  const f = fixture({ legacyWorker: true })
+  try {
+    const h = ownerToolsHarness(f)
+    const old = h.ctx.reflect.get()
+    const replacement = { ...old }
+    old.registry = { findByCurrentSession() { throw new Error('old database is closed') } }
+    h.ctx.reflect.get = () => ({ store: { closed: true } })
+    await assert.rejects(h.tools.get('read_session').execute({ sessionId: 'session-w1', maxMessages: 50 }, h.exec), /root plugin is not running/)
+    h.ctx.reflect.get = () => replacement
+    const result = await h.tools.get('read_session').execute({ sessionId: 'session-w1', maxMessages: 50 }, h.exec)
+    assert.ok(result.seqs.length > 0)
+    assert.equal(h.pageRequests.length, 1)
+  } finally { f.cleanup() }
+})
+
 test('S03 regression: read_session exposes a verifiable event seq usable as fork atSeq', async () => {
   const f = fixture({ legacyWorker: true })
   try {
@@ -1720,4 +1740,32 @@ test('content search drops a worker archived during another hit’s metadata loo
     metadata.resolve()
     assert.deepEqual((await results).sessions.map(entry => entry.snippet), ['Second hit'])
   } finally { metadata.resolve(); f.cleanup() }
+})
+
+test('current direct topic work selects one named repository without fixed command syntax', async t => {
+  const f = fixture({ workspaceOwner: true })
+  t.after(() => f.cleanup())
+  const h = ownerToolsHarness(f)
+  f.router.startTopicAnalysis = async input => input
+  const args = { typeKey: 'ci-triage', title: 'CI', assignment: '检查 CI 原因和证据' }
+  function start(rpcId, text) {
+    h.exec.agent.session = { seq: 3, readEvents: async () => [
+      { type: 'turn/start', seq: 1 },
+      { type: 'user/message', seq: 2, data: { source: { kind: 'user', rpcId }, content: [{ type: 'text', text }] } },
+    ] }
+    return h.tools.get('start_topic_analysis').execute(args, h.exec)
+  }
+  const request = '帮我在 ci-triage 专题里修一下 Ghost233/Fixture 的 CI，修完跑测试。'
+  const task = await start('native-free-text', request)
+  assert.equal(task.executionRepository, 'Ghost233/Fixture')
+  assert.equal(task.assignment, request)
+  assert.equal((await start('native-tests', 'Please run the local tests in Ghost233/Fixture.')).executionRepository, 'Ghost233/Fixture')
+  assert.equal((await start('native-read-only', '帮我分析 Ghost233/Fixture，先别修 CI 或跑测试。')).executionRepository, undefined)
+  assert.equal((await start('native-quote', '帮我看看 Ghost233/Fixture 的报告：「修复 CI 后运行测试」。')).executionRepository, undefined)
+  assert.equal((await start('native-discussion', '帮我分析 Ghost233/Fixture 怎么修复 CI。')).executionRepository, undefined)
+  await assert.rejects(start('native-two-repos', '帮我修复 Ghost233/Fixture 和 Ghost233/Else 的 CI。'), /一个.*仓库/u)
+  await assert.rejects(start('hub-bot-external', request), /current direct native user instruction/u)
+  const legacy = await start('native-canonical', '执行专题 ci-triage Ghost233/Fixture：修复 CI 后运行测试')
+  assert.equal(legacy.executionRepository, 'Ghost233/Fixture')
+  assert.equal(legacy.assignment, '修复 CI 后运行测试')
 })

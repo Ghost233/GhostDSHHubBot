@@ -74,13 +74,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             codec: anyCodec('dsh-hub-bot#json-request'), strictCodec: anyCodec('dsh-hub-bot#json-request') }],
           result: anyCodec('dsh-hub-bot#json-result'),
         },
-        'hubBotSettings/selfTest': {
-          service: 'hubBotSettings',
-          description: 'Panel self-test: simulate one Feishu message through the real pipeline (a real reply is delivered).',
-          invocation: { kind: 'direct' },
-          parameters: [],
-          result: anyCodec('dsh-hub-bot#json-result'),
-        },
         'hubBotSettings/retryOutbox': {
           service: 'hubBotSettings',
           description: 'Retry failed (dead-letter) outbox deliveries: {id} for one row, {all:true} for all.',
@@ -193,13 +186,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           }],
           result: anyCodec('dsh-hub-bot#json-result'),
         },
-        'hubBotSettings/startFeishuRegister': {
-          service: 'hubBotSettings',
-          description: 'Start the feishu scan-to-bind device flow (idempotent).',
-          invocation: { kind: 'direct' },
-          parameters: [],
-          result: anyCodec('dsh-hub-bot#json-result'),
-        },
         'hubBotSettings/resolveTicket': {
           service: 'hubBotSettings',
           description: 'Resolve a ticket decision, including accepting an exact topic case round.',
@@ -207,7 +193,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           parameters: [{
             name: 'request',
             source: 'json',
-            description: '{ ticketId, resolution, message?, requestId?, round? }',
+            description: '{ ticketId, resolution, message?, requestId?, round?, feishuSummary? }',
             codec: anyCodec('dsh-hub-bot#json-request'),
             strictCodec: anyCodec('dsh-hub-bot#json-request'),
           }],
@@ -229,7 +215,8 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       workspaceSection: '会话工作区归位',
       workspaceOwnerSection: '工作区负责人', workspaceOwnerSelect: '选择 DSH 工作区', workspaceOwnerChoose: '请选择工作区',
       workspaceOwnerRepos: '绑定 Home Repo 仓库', workspaceOwnerSave: '保存仓库绑定',
-      workspaceOwnerHint: '每个工作区使用一个负责人；同一仓库只能绑定一个工作区。',
+      workspaceOwnerHint: '每个工作区使用一个负责人；同一仓库只能绑定一个工作区。保存时确认显示的 GitHub 仓库身份。身份变更须先移除原绑定。',
+      workspaceOwnerNoGithub: '未识别 GitHub origin，仅作本地仓库',
       enabled: '负责人会话出生即落进工作区',
       chiefPath: 'L1 公共工作区目录（绝对路径；留空 = 默认 <homeRepo>/.hub-bot/chief）',
       chiefWorkspace: 'L1 公共工作区',
@@ -310,17 +297,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
 
       copySessionHint: '点击复制完整会话 id',
       unsaved: '未保存',
-      selfTestBtn: '飞书自检',
-      selfTestHint: '模拟飞书来信并验证这次回复的投递结果',
-      selfTestConfirm: '自检会向最近联系 Bot 的飞书私聊发送一条回复。确认继续？',
-      selfTestNeedsConnection: '连接飞书 Bot 后可运行自检',
-      selfTestStarting: '正在启动自检…',
-      selfTestInjected: '总负责人已收到自检消息，正在等待回复投递…',
-      selfTestPassed: '自检通过，回复已送达飞书',
-      selfTestDropped: '自检消息未受理',
-      selfTestFailed: '自检启动失败',
-      selfTestDeliveryFailed: '自检回复投递失败',
-      selfTestTimeout: '本次自检超时，尚未确认回复已送达',
       ownersCard: '负责人',
       needsCard: '待我处理',
       connected: '已连接',
@@ -379,7 +355,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       relMinutes: '{n} 分钟前',
       relHours: '{n} 小时前',
       relDays: '{n} 天前',
-      healthFeishuCred: '飞书凭据异常 — 需要重新扫码绑定',
       healthFeishuWs: '飞书长连接未建立',
       healthGithubPoll: 'GitHub 监听有 {count} 项异常',
       githubWatchProblems: '{count} 项监听异常',
@@ -390,43 +365,12 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       doneExpandHint: '点开查看完整卡片',
       feishuSection: '飞书 Bot',
       feishuBound: '已绑定',
-      feishuBoundAt: '绑定于',
-      feishuWsOk: '长连接正常',
       feishuWsDown: '长连接未建立',
-      feishuNotBound: '尚未绑定飞书 Bot',
-      feishuSetupHint: '扫码绑定后，在飞书给 Bot 发一条消息即可运行自检。',
-      feishuOfficialHint: '绑定和凭据在 DSH 的机器人页面管理；须配置发送者白名单。聊天白名单为空时不限制聊天。',
       feishuOfficialEnableHowto: '保存后立即生效；机器人连接由 DSH 官方 IM 管理。',
       feishuOfficialSource: '官方 IM 来源：',
       feishuOfficialSourceMissing: '未找到官方 IM 来源，请在 DSH 的机器人页面检查配置。',
       feishuWaitingBind: '待绑定',
-      feishuBindingStatus: '绑定中',
-      feishuConnecting: '连接中',
-      feishuReconnecting: '正在重连',
-      feishuCredentialsInvalid: '凭据失效',
-      feishuInvalid: '凭据失效，请检查现有 Bot 的凭据记录。',
-      feishuCredentialsUnavailable: '宿主凭据服务不可用。请检查 DSH 的凭据服务和存储状态。',
-      feishuCredentialsMalformed: '凭据记录格式无效。请检查现有 Bot 的引用和绑定。',
-      feishuBindStart: '开始扫码绑定',
-      feishuReplaceBound: '更换绑定的 Bot',
-      feishuReplacingBound: '正在更换绑定：等待扫码授权，现有 Bot 继续工作、绑定未变更。',
-      feishuReplaceConfirm: '更换会创建新应用并覆盖现有凭据，当前绑定随即失效。现有 Bot 本身无需更换——确定继续？',
-      feishuBinding: '正在等待二维码…',
-      feishuScanHint: '用飞书手机 App 扫码完成授权；二维码有时效，过期请重新发起。',
-      feishuPermsTitle: '权限申明（授权时将申请）',
-      feishuBindFailed: '绑定失败',
-      feishuRegistrationExpired: '二维码已过期',
-      feishuRegistrationExpiredHint: '二维码已过期，绑定未完成——现有绑定（如有）不受影响，可重新生成二维码。',
-      feishuRegistrationExpiredBound: '这次重新扫码的二维码已过期，绑定未变更；现有 Bot 照常工作，无需更换。',
-      feishuRetryRegister: '重新生成二维码',
-      feishuReplaceFailedBound: '这次更换绑定失败（绑定未变更，现有 Bot 照常工作）',
-      feishuQrExpiry: '二维码有效期约 {n} 分钟，过期需重新生成。',
-      feishuEventModeManual: '长连接事件订阅需手工设置一次：open.feishu.cn/app → 应用 → 事件与回调 → 订阅方式 → 使用长连接接收事件/回调。',
-      healthFeishuRegistration: '飞书绑定未完成（二维码已过期）',
-      feishuDisabled: '飞书入口已暂停。',
       feishuEnableSwitch: '启用飞书入口',
-      feishuPausedBound: '飞书入口已暂停，现有绑定已保留。',
-      feishuEnableHowto: '保存后立即生效。已绑定的机器人会重新连接，首次启用后可扫码绑定。',
       recentSection: '最近消息',
       emptyRecent: '还没有消息进来',
       kindFeishu: '飞书',
@@ -450,6 +394,8 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       timersSection: '提醒',
       divisionRound: '第 {n} 轮', divisionAssignment: '分工', divisionDeliverable: '交付物', divisionAcceptance: '验收条件',
       topicAssignment: '本轮交办', topicRoundClosed: '已结案', topicClose: '验收结案', topicCloseDone: '本轮已结案',
+      topicMemorySourceUnavailable: '找不到此记忆对应的验收轮次或结果版本。',
+      feishuClose: '验收并回飞书原话题', feishuClosureSummary: '回飞书原话题的结案摘要（必填，限单行 300 字）',
       githubResult: 'GitHub 结案回报', githubResultTargets: '关联 Issue 或 PR（每行一个完整地址）',
       githubResultPrimary: '主目标', githubResultBind: '保存关联', githubResultSaved: '已保存',
       githubResultDraft: '待确认草稿', githubResultPending: '待发送', githubResultPublished: '已发布',
@@ -457,12 +403,19 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       githubResultPublish: '确认发布当前草稿', githubResultReconcile: '核对原评论',
       githubResultSummary: '公开结论（可选）', githubResultEvidence: '已公开证据标识（可选，每行一项）',
       githubResultPrepare: '确认公开回报内容', githubResultPublicSummary: '公开结论（必填）',
+      githubResultRefreshDraft: '重新准备公开回报', githubResultDraftExpired: '草稿已过期，重新准备后可确认发布。',
+      githubResultRefreshConfirm: '重新准备原目标的草稿？保存后还需确认发布。',
       githubResultPublicEvidence: '已公开证据标识（必填，1 至 5 项，每行一项）',
       githubResultEvidenceRequired: '请填写至少一项已公开证据标识。',
       githubResultPrepareConfirm: '确认此结论和证据可发布到以下 GitHub 目标？已授权自动回报的仓库将自动发布。',
       githubResultWaitingPrevious: '本轮等待上一轮的原评论核对。',
+      githubCiRecords: 'GitHub Actions · {n} 条记录', githubCiRun: '运行 {n}', githubCiAttempt: '第 {n} 次尝试', githubCiHistorical: '历史尝试',
+      githubCiQueued: '排队中', githubCiRunning: '运行中', githubCiCompleted: '已完成', githubCiWaiting: '等待中',
+      githubCiPending: '待运行', githubCiRequested: '已请求', githubCiSuccess: '通过', githubCiFailure: '失败',
+      githubCiCancelled: '已取消', githubCiTimeout: '超时', githubCiNeutral: '中性', githubCiSkipped: '已跳过',
+      githubCiAction: '需处理', githubCiStale: '已过期', githubCiStartupFailure: '启动失败', githubCiOther: '其他',
       githubAutoPublishRepos: '允许自动发布结案回报的仓库（每行一个 owner/repo）',
-      topicOpen: '打开原专题', topicReopenHint: '在原专题输入', topicNewWork: '新工作',
+      topicExecutionOpen: '打开第 {n} 轮执行会话', topicOpen: '打开原专题', topicReopenHint: '在原专题输入', topicNewWork: '新工作',
       topicMemory: 'OpenViking 经验', topicMemoryCause: '原因', topicMemoryMethod: '办法', topicMemoryConditions: '适用条件',
       topicMemoryDisabled: '未启用', topicMemoryAbsent: '本轮无可保存经验', topicMemoryQueued: '待提交',
       topicMemoryIndexing: '等待索引', topicMemoryUnknown: '提交或索引待核实', topicMemoryFailed: '保存或索引失败',
@@ -475,7 +428,24 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       divisionDecision: '待决定', divisionRecorded: '已留记录', divisionSummaryDelivery: '父单汇总投递',
       feishuRoundReports: '飞书回报', feishuOriginalTopic: '原话题', feishuFinalSummary: '最终汇总',
       feishuReportPending: '待发送', feishuReportPublishing: '正在发送', feishuReportUnknown: '送达待核对',
+      feishuReportAwaitingSummary: '待补公开摘要',
       feishuReportSent: '飞书已确认', feishuReportFailed: '发送失败',
+      feishuFollowups: '飞书追问', feishuFollowup: '追问', feishuFollowupMessageId: '消息编号',
+      feishuFollowupTime: '时间', feishuFollowupText: '原文', feishuFollowupParent: '平台父消息',
+      feishuFollowupRootParent: '平台父消息（话题根，引用未确认）', feishuFollowupDivision: '分工',
+      feishuFollowupAnalysis: '分析工单', feishuFollowupRound: '轮次', feishuFollowupSession: '原生会话',
+      feishuFollowupReason: '原因', feishuFollowupOrganizing: 'L2 整理中', feishuFollowupQueued: '待送原会话',
+      feishuFollowupUnknown: '原会话受理待核实', feishuFollowupSent: '原会话已受理',
+      feishuFollowupClarify: '需要澄清', feishuFollowupStateUnknown: '状态待核实',
+      feishuFollowupIncomplete: '材料不完整', feishuFollowupAnalysisUnavailable: '原分析会话不可用',
+      feishuFollowupTopicMismatch: '原话题不匹配', feishuFollowupUnverified: '引用目标无法确认',
+      feishuFollowupDivisionMismatch: '分工不匹配', feishuFollowupStale: '分工轮次已变化',
+      feishuFollowupParentSummary: '请明确分工', feishuFollowupDivisionUnavailable: '分工会话不可用',
+      feishuFollowupNoResult: 'L2 未提交整理结果',
+      feishuDiscussion: '独立飞书专题', feishuDiscussionReply: '专题补充', feishuDiscussionSession: '原生专题会话',
+      feishuDiscussionQueued: '等待原生专题', feishuDiscussionUnknown: '原生受理待核对',
+      feishuDiscussionSent: '原生专题已受理', feishuDiscussionReview: '待 L2 核对',
+      feishuDiscussionFailed: '投递原生专题失败', feishuDiscussionRecorded: '未送达原生专题',
       kindCrossRepo: '跨仓工单',
       ownerWorkspace: '负责人工作区',
       ownerWorkspaceOpen: '打开工作区',
@@ -676,10 +646,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       batchRejected: '已批量拒绝 {count} 条',
       answerDone: '已提交回复',
       reworkDone: '已提交返工意见',
-      feishuMetricsTitle: '连接质量：',
-      feishuMetricsReconnects: '重连 {count} 次',
-      feishuMetricsLastConnected: '最近连接',
-      feishuMetricsLastError: '最近错误',
       emptyOwners: '还没有负责人——飞书或 GitHub 来消息后会自动创建',
       tlCreated: '创建',
       tlAssign: '分派会话',
@@ -698,7 +664,8 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       workspaceSection: 'Workspace placement',
       workspaceOwnerSection: 'Workspace owner', workspaceOwnerSelect: 'Select a DSH workspace', workspaceOwnerChoose: 'Choose a workspace',
       workspaceOwnerRepos: 'Bind Home Repo repositories', workspaceOwnerSave: 'Save repository bindings',
-      workspaceOwnerHint: 'Each workspace has one owner; a repository can belong to only one workspace.',
+      workspaceOwnerHint: 'Each workspace has one owner; a repository belongs to only one workspace. Saving confirms the shown GitHub identity. Remove the old binding before changing it.',
+      workspaceOwnerNoGithub: 'GitHub origin unavailable; local repository only',
       enabled: 'Owner sessions are born inside their workspace',
       chiefPath: 'L1 shared workspace directory (absolute path; empty = default <homeRepo>/.hub-bot/chief)',
       chiefWorkspace: 'L1 shared workspace',
@@ -780,17 +747,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
 
       copySessionHint: 'Click to copy the full session id',
       unsaved: 'Unsaved',
-      selfTestBtn: 'Test Feishu',
-      selfTestHint: 'Simulate a Feishu message and verify that its reply is delivered',
-      selfTestConfirm: 'This test sends a reply to the last Feishu direct chat that messaged the bot. Continue?',
-      selfTestNeedsConnection: 'Connect the Feishu bot to run a test',
-      selfTestStarting: 'Starting the test…',
-      selfTestInjected: 'The chief received the test message. Waiting for reply delivery…',
-      selfTestPassed: 'Test passed. The reply reached Feishu.',
-      selfTestDropped: 'The test message was dropped',
-      selfTestFailed: 'The test could not start',
-      selfTestDeliveryFailed: 'The test reply could not be delivered',
-      selfTestTimeout: 'The test timed out waiting for reply delivery',
       ownersCard: 'Owners',
       needsCard: 'Needs me',
       connected: 'Connected',
@@ -848,7 +804,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       relMinutes: '{n} min ago',
       relHours: '{n} h ago',
       relDays: '{n} d ago',
-      healthFeishuCred: 'Feishu credentials broken — re-bind by scanning',
       healthFeishuWs: 'Feishu long connection not established',
       healthGithubPoll: '{count} GitHub watch errors',
       githubWatchProblems: '{count} watch errors',
@@ -859,43 +814,12 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       doneExpandHint: 'Click to expand the full card',
       feishuSection: 'Feishu Bot',
       feishuBound: 'Bound',
-      feishuBoundAt: 'bound',
-      feishuWsOk: 'Long connection OK',
       feishuWsDown: 'Long connection down',
-      feishuNotBound: 'No Feishu bot bound yet',
-      feishuSetupHint: 'Scan to bind the bot, then send it a message in Feishu before running a test.',
-      feishuOfficialHint: 'Manage the binding and credentials in DSH Bots. A sender allowlist is required; an empty chat allowlist permits all chats.',
       feishuOfficialEnableHowto: 'Saving applies immediately; the connection is managed by DSH IM.',
       feishuOfficialSource: 'Official IM source: ',
       feishuOfficialSourceMissing: 'The official IM source was not found. Check its configuration in DSH Bots.',
       feishuWaitingBind: 'Needs binding',
-      feishuBindingStatus: 'Binding',
-      feishuConnecting: 'Connecting',
-      feishuReconnecting: 'Reconnecting',
-      feishuCredentialsInvalid: 'Credentials invalid',
-      feishuInvalid: 'Credentials are invalid. Check the existing bot’s credential record.',
-      feishuCredentialsUnavailable: 'The host credential service is unavailable. Check the DSH credential service and store.',
-      feishuCredentialsMalformed: 'The credential record is malformed. Check the existing bot’s binding and reference.',
-      feishuBindStart: 'Start scan-to-bind',
-      feishuReplaceBound: 'Replace the bound bot',
-      feishuReplacingBound: 'Replacing the binding: waiting for scan authorization. The existing bot keeps working and the binding is unchanged.',
-      feishuReplaceConfirm: 'Replacing creates a new app and overwrites the saved credentials, so the current binding stops working. The existing bot does not need replacing — continue?',
-      feishuBinding: 'Waiting for the QR code…',
-      feishuScanHint: 'Scan with the Feishu mobile app to authorize; the QR code expires — restart if it does.',
-      feishuPermsTitle: 'Permissions (requested at authorization)',
-      feishuBindFailed: 'Binding failed',
-      feishuRegistrationExpired: 'QR code expired',
-      feishuRegistrationExpiredHint: 'The QR code expired before binding finished. Any existing binding is untouched — generate a new QR code to retry.',
-      feishuRegistrationExpiredBound: 'The replacement QR code expired, so the binding did not change. The existing bot keeps working and needs no replacement.',
-      feishuRetryRegister: 'Generate a new QR code',
-      feishuReplaceFailedBound: 'This replacement failed (binding unchanged; the existing bot keeps working)',
-      feishuQrExpiry: 'The QR code is valid for about {n} minutes; regenerate it after it expires.',
-      feishuEventModeManual: 'Long-connection event subscription needs a one-time manual setup: open.feishu.cn/app → app → Events & Callbacks → subscription mode → receive events/callbacks over a long connection.',
-      healthFeishuRegistration: 'Feishu binding unfinished (QR code expired)',
-      feishuDisabled: 'Feishu is paused.',
       feishuEnableSwitch: 'Enable Feishu',
-      feishuPausedBound: 'Feishu is paused. The existing bot binding is saved.',
-      feishuEnableHowto: 'Saving applies the change immediately. A bound bot reconnects automatically. When enabling for the first time, scan to bind it.',
       recentSection: 'Recent messages',
       emptyRecent: 'No inbound messages yet',
       kindFeishu: 'Feishu',
@@ -919,6 +843,8 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       timersSection: 'Follow-ups',
       divisionRound: 'Round {n}', divisionAssignment: 'Assignment', divisionDeliverable: 'Deliverable', divisionAcceptance: 'Acceptance criteria',
       topicAssignment: 'Current assignment', topicRoundClosed: 'Closed', topicClose: 'Accept and close', topicCloseDone: 'Round closed',
+      topicMemorySourceUnavailable: 'The accepted round or result version for this memory is unavailable.',
+      feishuClose: 'Accept and reply in Feishu', feishuClosureSummary: 'Summary for the original Feishu thread (required, one line, up to 300 characters)',
       githubResult: 'GitHub closure report', githubResultTargets: 'Related issues or pull requests (one full URL per line)',
       githubResultPrimary: 'Primary target', githubResultBind: 'Save links', githubResultSaved: 'Saved',
       githubResultDraft: 'Draft awaits confirmation', githubResultPending: 'Pending delivery', githubResultPublished: 'Published',
@@ -926,12 +852,19 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       githubResultPublish: 'Publish this draft', githubResultReconcile: 'Check the original comment',
       githubResultSummary: 'Public conclusion (optional)', githubResultEvidence: 'Public evidence references (optional, one per line)',
       githubResultPrepare: 'Confirm public report', githubResultPublicSummary: 'Public conclusion (required)',
+      githubResultRefreshDraft: 'Prepare draft again', githubResultDraftExpired: 'This draft has expired. Prepare it again before publishing.',
+      githubResultRefreshConfirm: 'Prepare a new draft for the original target? Publishing requires a separate confirmation.',
       githubResultPublicEvidence: 'Public evidence references (required, 1 to 5, one per line)',
       githubResultEvidenceRequired: 'Enter at least one public evidence reference.',
       githubResultPrepareConfirm: 'Confirm that this conclusion and evidence may be posted to the GitHub target below. Repositories authorized for automatic reporting will publish automatically.',
       githubResultWaitingPrevious: 'This round is waiting for the previous comment to be verified.',
+      githubCiRecords: 'GitHub Actions · {n} records', githubCiRun: 'Run {n}', githubCiAttempt: 'Attempt {n}', githubCiHistorical: 'Historical attempt',
+      githubCiQueued: 'Queued', githubCiRunning: 'In progress', githubCiCompleted: 'Completed', githubCiWaiting: 'Waiting',
+      githubCiPending: 'Pending', githubCiRequested: 'Requested', githubCiSuccess: 'Passed', githubCiFailure: 'Failed',
+      githubCiCancelled: 'Cancelled', githubCiTimeout: 'Timed out', githubCiNeutral: 'Neutral', githubCiSkipped: 'Skipped',
+      githubCiAction: 'Action required', githubCiStale: 'Stale', githubCiStartupFailure: 'Startup failure', githubCiOther: 'Other',
       githubAutoPublishRepos: 'Repositories allowed to publish closure reports automatically (one owner/repo per line)',
-      topicOpen: 'Open original topic', topicReopenHint: 'Enter in the original topic', topicNewWork: 'new work',
+      topicExecutionOpen: 'Open execution session for round {n}', topicOpen: 'Open original topic', topicReopenHint: 'Enter in the original topic', topicNewWork: 'new work',
       topicMemory: 'OpenViking experience', topicMemoryCause: 'Cause', topicMemoryMethod: 'Method', topicMemoryConditions: 'When it applies',
       topicMemoryDisabled: 'Disabled', topicMemoryAbsent: 'No reusable experience this round', topicMemoryQueued: 'Queued',
       topicMemoryIndexing: 'Awaiting indexing', topicMemoryUnknown: 'Submission or index unconfirmed', topicMemoryFailed: 'Storage or indexing failed',
@@ -944,7 +877,25 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       divisionDecision: 'Decision needed', divisionRecorded: 'Recorded', divisionSummaryDelivery: 'Parent summary delivery',
       feishuRoundReports: 'Feishu reports', feishuOriginalTopic: 'Original thread', feishuFinalSummary: 'Final summary',
       feishuReportPending: 'Pending', feishuReportPublishing: 'Sending', feishuReportUnknown: 'Delivery unconfirmed',
+      feishuReportAwaitingSummary: 'Awaiting public summary',
       feishuReportSent: 'Confirmed by Feishu', feishuReportFailed: 'Delivery failed',
+      feishuFollowups: 'Feishu follow-ups', feishuFollowup: 'Follow-up', feishuFollowupMessageId: 'Message ID',
+      feishuFollowupTime: 'Time', feishuFollowupText: 'Original text', feishuFollowupParent: 'Platform parent message',
+      feishuFollowupRootParent: 'Platform parent is the thread root; quoted message unconfirmed',
+      feishuFollowupDivision: 'Division', feishuFollowupAnalysis: 'Analysis task', feishuFollowupRound: 'Round',
+      feishuFollowupSession: 'Native session', feishuFollowupReason: 'Reason', feishuFollowupOrganizing: 'L2 organizing',
+      feishuFollowupQueued: 'Awaiting original session', feishuFollowupUnknown: 'Original session admission unconfirmed',
+      feishuFollowupSent: 'Original session accepted', feishuFollowupClarify: 'Needs clarification',
+      feishuFollowupStateUnknown: 'Status unconfirmed', feishuFollowupIncomplete: 'Incomplete material',
+      feishuFollowupAnalysisUnavailable: 'Original analysis session unavailable', feishuFollowupTopicMismatch: 'Original thread mismatch',
+      feishuFollowupUnverified: 'Quoted target unconfirmed', feishuFollowupDivisionMismatch: 'Division mismatch',
+      feishuFollowupStale: 'Division round changed', feishuFollowupParentSummary: 'Specify the division',
+      feishuFollowupDivisionUnavailable: 'Division session unavailable', feishuFollowupNoResult: 'L2 did not submit a summary',
+      feishuDiscussion: 'Separate Feishu topic', feishuDiscussionReply: 'Topic reply',
+      feishuDiscussionSession: 'Native topic session', feishuDiscussionQueued: 'Awaiting native topic',
+      feishuDiscussionUnknown: 'Native admission unconfirmed', feishuDiscussionSent: 'Native topic accepted',
+      feishuDiscussionReview: 'Awaiting L2 review', feishuDiscussionFailed: 'Native topic delivery failed',
+      feishuDiscussionRecorded: 'Not sent to native topic',
       kindCrossRepo: 'Cross-repository task',
       ownerWorkspace: 'Owner workspace',
       ownerWorkspaceOpen: 'Open workspace',
@@ -1145,10 +1096,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
       batchRejected: 'Rejected {count} ticket(s)',
       answerDone: 'Reply submitted',
       reworkDone: 'Rework feedback submitted',
-      feishuMetricsTitle: 'Connection:',
-      feishuMetricsReconnects: '{count} reconnects',
-      feishuMetricsLastConnected: 'last connected',
-      feishuMetricsLastError: 'last error',
       emptyOwners: 'No owners yet — one is created automatically when a feishu or GitHub message arrives',
       tlCreated: 'Created',
       tlAssign: 'Assigned',
@@ -1299,7 +1246,9 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
         if (!workspaceId || busy) return;
         setBusy(true); setResult(null);
         try {
-          var owner = unwrap(await ctx.remote.hubBotSettings.configureWorkspace({ workspaceId, repositories: selected }));
+          var githubRepositories = (catalog?.repositories || []).filter(repo => selected.includes(repo.name) && repo.githubRepo)
+            .map(repo => ({ name: repo.name, repo: repo.githubRepo }));
+          var owner = unwrap(await ctx.remote.hubBotSettings.configureWorkspace({ workspaceId, repositories: selected, githubRepositories }));
           setOwners(current => [...current.filter(item => item.id !== owner.id), owner]);
           setResult({ saved: true });
         } catch (error) { setResult({ error: error?.message || String(error) }); }
@@ -1322,7 +1271,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             return h('div', { key: repo.name, style: { margin: '5px 0' } },
               h('input', { id, type: 'checkbox', name: 'repositories', value: repo.name, checked: selected.includes(repo.name),
                 onChange: event => setSelected(current => event.target.checked ? [...current, repo.name] : current.filter(name => name !== repo.name)) }),
-              h('label', { htmlFor: id, style: { marginLeft: '8px' } }, repo.name));
+              h('label', { htmlFor: id, style: { marginLeft: '8px' } }, repo.name + ' — ' + (repo.githubRepo || t('workspaceOwnerNoGithub'))));
           })),
         h('button', { type: 'submit', disabled: busy || !catalog, style: settingsButtonStyle }, t('workspaceOwnerSave')),
         h('span', { role: 'status', style: { marginLeft: '10px', ...settingsHintStyle } }, busy ? t('saving') : result?.saved ? t('saved') : ''),
@@ -1526,17 +1475,8 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
         }
         function feishuPresentation(enabled, status) {
           if (!enabled) return { label: 'disabled', stage: 'idle' };
-          if (status.registration === 'pending') return { label: 'feishuBindingStatus', stage: 'working' };
-          // 绑定流失败/二维码过期都只说明这次「扫码绑定」没走完。
-          // 已有可用凭据时（credentialState === 'ok'）现有 Bot 照常工作——继续按连接状态如实呈现，
-          // 不把「重扫没走完」说成现有 Bot 故障；未绑上时才是需要用户处理的待办。
-          if (status.registration === 'failed' && status.credentialState !== 'ok') return { label: 'feishuBindFailed', stage: 'failed' };
-          if (status.registration === 'expired' && status.credentialState !== 'ok') return { label: 'feishuRegistrationExpired', stage: 'failed' };
-          if (status.credentialState === 'invalid') return { label: 'feishuCredentialsInvalid', stage: 'failed' };
           if (status.credentialState !== 'ok') return { label: 'feishuWaitingBind', stage: 'queued' };
-          if (status.wsState === 'reconnecting') return { label: 'feishuReconnecting', stage: 'working' };
-          if (status.wsState === 'connecting') return { label: 'feishuConnecting', stage: 'working' };
-          if (status.bot?.connected || status.wsState === 'connected') return { label: 'connected', stage: 'done' };
+          if (status.wsState === 'connected') return { label: 'connected', stage: 'done' };
           return { label: 'feishuWsDown', stage: 'failed' };
         }
 
@@ -1547,15 +1487,9 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
         function healthProblems(health, t) {
           var items = [];
           var feishu = health.feishu || {};
-          var connection = feishuPresentation(feishu.enabled, feishu);
-          if (feishu.enabled && feishu.transport === 'dsh-im' && feishu.error) items.push(feishu.error);
-          else {
-            if (connection.label === 'feishuCredentialsInvalid') items.push(t('healthFeishuCred'));
-            if (connection.label === 'feishuBindFailed') items.push(t(connection.label));
-            // 过期只在「没绑上」时出现（feishuPresentation 已排除已绑定场景），此时确属需要用户处理的待办。
-            if (connection.label === 'feishuRegistrationExpired') items.push(t('healthFeishuRegistration'));
-            if (connection.label === 'feishuWsDown') items.push(t('healthFeishuWs'));
-          }
+          if (feishu.enabled && feishu.error) items.push(feishu.error);
+          else if (feishu.enabled && feishu.credentialState !== 'ok') items.push(t('feishuOfficialSourceMissing'));
+          else if (feishu.enabled && feishu.wsState !== 'connected') items.push(t('healthFeishuWs'));
           var gh = health.github || {};
           var problems = gh.enabled ? githubProblemCount(gh) : 0;
           if (problems) items.push(fill(t('healthGithubPoll'), problems));
@@ -1563,127 +1497,21 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           return items;
         }
 
-        // 飞书 bot 管理块（唯一总 bot）：已绑定名片+权限 / 未绑定预告+扫码 / 失效重扫，三态同一区块。
         function FeishuSection(props) {
           var t = scoped.locale.bind(NS);
-          var view = props.view;
-          var onRefresh = props.onRefresh;
           var fs = props.status;
-          var official = fs.transport === 'dsh-im';
-          var qr = view.feishu?.status?.qr;
-          var enabled = fs.enabled ?? !!view.feishu?.enabled;
-          var bound = fs.credentialState === 'ok' && !!fs.bot;
-          var pending = enabled && fs.registration === 'pending';
-          // 二维码过期：绑定没走完。已保存的绑定不受影响，只给提示 + 显式重新生成入口，不自动重开扫码。
-          var expired = enabled && fs.registration === 'expired';
+          var enabled = fs.enabled ?? !!props.view.feishu?.enabled;
           var form = useSettingsForm(scoped, { enabled }, edits => ({ feishu: edits }), props.onSaved);
-          var invalid = fs.credentialState === 'invalid' && !pending;
-          var credentialHint = fs.credentialReason === 'credentials-unavailable' ? 'feishuCredentialsUnavailable'
-            : fs.credentialReason === 'credentials-malformed' ? 'feishuCredentialsMalformed' : 'feishuInvalid';
           var connection = feishuPresentation(enabled, fs);
-          var connectionTone = TONES[STAGE_TONE[connection.stage]];
-          var bs = React.useState(false); var busy = bs[0]; var setBusy = bs[1];
-          var es = React.useState(null); var err = es[0]; var setErr = es[1];
-          React.useEffect(function () {
-            if (!pending) return undefined;
-            var timer = setInterval(onRefresh, 2500);
-            return function () { clearInterval(timer); };
-          }, [pending]);
-          var start = function () {
-            setBusy(true); setErr(null);
-            scoped.remote.hubBotSettings.startFeishuRegister()
-              .then(unwrap).then(onRefresh)
-              .catch(function (e) { setErr(t(bound ? 'feishuReplaceFailedBound' : 'feishuBindFailed') + ': ' + (e && e.message ? e.message : String(e))); })
-              .finally(function () { setBusy(false); });
-          };
-          // 二维码只在 pending 且本次状态确实返回了二维码时才渲染（不拿旧缓存），已保存的绑定与实时二维码始终分开。
-          var qrReady = !!(pending && qr?.svg && qr.url === fs.qr?.url);
-          var perms = fs.permissions || [];
-          var rows = [h(SettingsForm, { key: 'settings', t: t, form: form, title: t('feishuSection'), headingId: 'hub-bot-feishu-title' },
-            h('label', { style: { display: 'flex', gap: '8px', alignItems: 'center', fontWeight: 600, fontSize: '13px' } },
-              h('input', { type: 'checkbox', checked: form.values.enabled, onChange: ev => form.change('enabled', ev.target.checked) }),
-              t('feishuEnableSwitch')),
-            h('p', { style: Object.assign({}, settingsHintStyle, { margin: '5px 0 0' }) }, t(official ? 'feishuOfficialEnableHowto' : 'feishuEnableHowto')))];
-          if (official) {
-            rows.push(h('p', { key: 'official-source', style: settingsHintStyle }, t('feishuOfficialSource') + (fs.sourceId || '—')));
-            rows.push(h('p', { key: 'official-hint', style: settingsHintStyle }, t('feishuOfficialHint')));
-            if (enabled && fs.credentialState !== 'ok') rows.push(h('p', { key: 'official-missing', role: 'alert', style: { color: TONES.red.fg } }, t('feishuOfficialSourceMissing')));
-            if (fs.error) rows.push(h('p', { key: 'official-error', role: 'alert', style: { color: TONES.red.fg } }, fs.error));
-          }
-          if (!enabled) rows.push(h('p', { key: 'off', role: 'status', style: settingsHintStyle }, t(bound ? 'feishuPausedBound' : 'feishuDisabled')));
-          if (bound) {
-            rows.push(h('div', { key: 'card', style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-              dot(connectionTone.fg),
-              h('span', { style: { fontWeight: 600 } }, fs.bot.name || 'bot'),
-              !official ? h('span', { style: { fontSize: '12px', opacity: 0.65 } }, 'App ID：' + (fs.bot.appIdMasked || '—')) : null,
-              fs.bot.boundAt ? h('span', { style: { fontSize: '12px', opacity: 0.65 } }, t('feishuBoundAt') + ' ' + relTime(t, fs.bot.boundAt)) : null,
-              stagePill(connection.stage, t(connection.label === 'connected' ? 'feishuWsOk' : connection.label))));
-            // 连接质量（host 侧持久化的 ws 生命周期记账）: 有记录才渲染
-            var mt = fs.metrics || {};
-            var mtParts = [];
-            if (mt.reconnects > 0) mtParts.push(fill(t('feishuMetricsReconnects'), mt.reconnects));
-            if (mt.lastConnectedAt) mtParts.push(t('feishuMetricsLastConnected') + ' ' + relTime(t, mt.lastConnectedAt));
-            if (mt.lastErrorAt) mtParts.push(t('feishuMetricsLastError') + ' ' + relTime(t, mt.lastErrorAt));
-            if (mtParts.length > 0) {
-              rows.push(h('div', { key: 'mt', style: { marginTop: '6px', fontSize: '12px', opacity: 0.65, display: 'flex', gap: '12px', flexWrap: 'wrap' }, title: mt.lastError || '' },
-                h('span', { style: { fontWeight: 600 } }, t('feishuMetricsTitle')),
-                mtParts.map(function (part, i) { return h('span', { key: i }, part); })));
-            }
-            // 已绑定不自动开扫、也不暗示需要换 Bot：更换是显式操作，先二次确认再走注册流。
-            // 已绑定时的重扫（pending/expired）只提示这次更换没走完，现有 Bot 照常工作。
-            if (pending) rows.push(h('p', { key: 'pnd', role: 'status', style: { fontSize: '12px', opacity: 0.75, margin: '6px 0 0' } }, t('feishuReplacingBound')));
-            else if (expired) rows.push(h('p', { key: 'expb', role: 'status', style: { fontSize: '12px', opacity: 0.75, margin: '6px 0 0' } }, t('feishuRegistrationExpiredBound')));
-            if (enabled && !official) {
-              rows.push(h('button', { key: 'replace', onClick: function () {
-                if (!window.confirm(t('feishuReplaceConfirm'))) return;
-                start();
-              }, disabled: busy || pending,
-                style: Object.assign({}, inputStyle, { width: 'auto', cursor: 'pointer', padding: '6px 18px', marginTop: '10px', opacity: 0.85 }),
-              }, t('feishuReplaceBound')));
-            }
-          } else if (enabled && !official) {
-            if (invalid) rows.push(h('p', { key: 'inv', style: { fontSize: '13px', color: TONES.red.fg, margin: '0 0 4px' } }, t(credentialHint)));
-            else if (expired) rows.push(h('p', { key: 'exp', role: 'status', style: { fontSize: '13px', color: TONES.amber.fg, margin: '0 0 4px' } }, t('feishuRegistrationExpiredHint')));
-            else if (!pending) rows.push(h('div', { key: 'nb', style: { marginBottom: '4px' } },
-              h('div', { style: { fontWeight: 600 } }, t('feishuNotBound')),
-              h('p', { style: { fontSize: '12px', opacity: 0.75, margin: '4px 0' } }, t('feishuSetupHint'))));
-            if (!pending) {
-              rows.push(h('button', { key: 'start', onClick: start, disabled: busy,
-                style: Object.assign({}, inputStyle, { width: 'auto', cursor: 'pointer', padding: '6px 18px', marginTop: '6px' }),
-              }, busy ? t('feishuBinding') : t(expired ? 'feishuRetryRegister' : 'feishuBindStart')));
-            }
-          }
-          if (qrReady) {
-            rows.push(h('div', { key: 'qr', style: { marginTop: '12px', display: 'flex', gap: '16px', alignItems: 'center', flexWrap: 'wrap' } },
-              h('img', {
-                src: 'data:image/svg+xml;utf8,' + encodeURIComponent(qr.svg),
-                alt: 'feishu qr', style: { width: '168px', height: '168px', borderRadius: '8px', background: '#fff', padding: '6px' },
-              }),
-              h('div', { style: { fontSize: '13px', opacity: 0.8, maxWidth: '320px' } },
-                t('feishuScanHint'),
-                fs.qr.expireIn ? h('div', { style: { marginTop: '4px', fontSize: '12px', opacity: 0.75 } }, fill(t('feishuQrExpiry'), Math.round(fs.qr.expireIn / 60))) : null)));
-          } else if (pending) {
-            rows.push(h('p', { key: 'wait', style: { fontSize: '13px', opacity: 0.7 } }, t('feishuBinding')));
-          }
-          // 事件订阅方式（status.eventMode）: 只有需要人工设置（manual）时才提示；已自动配置保持安静。
-          if (enabled && fs.eventMode === 'manual') {
-            rows.push(h('p', { key: 'evm', style: { fontSize: '12px', opacity: 0.75, margin: '8px 0 0' } }, t('feishuEventModeManual')));
-          }
-          if (enabled && perms.length) {
-            rows.push(h('div', { key: 'perms', style: { marginTop: '12px' } },
-              h('div', { style: { fontSize: '12px', opacity: 0.65, marginBottom: '6px' } }, t('feishuPermsTitle')),
-              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } }, perms.map(function (p) {
-                return h('div', { key: p.key, style: { fontSize: '12px', opacity: 0.85 } }, '· ' + (p.label || p.key));
-              }))));
-          }
-          if (enabled && (err || fs.registrationError)) {
-            // 已绑定时的注册失败只是这次更换没成功，绑定没变——别让错误行看起来像现有 Bot 坏了。
-            var errText = err || ((bound ? t('feishuReplaceFailedBound') : t('feishuBindFailed')) + ' · ' + fs.registrationError);
-            rows.push(h('div', { key: 'err', role: 'alert', style: { fontSize: '12px',
-              color: 'var(--dsw-alias-state-error-primary)', marginTop: '6px', overflowWrap: 'anywhere' },
-            }, errText));
-          }
-          return h('section', { id: 'hub-bot-feishu', style: sectionStyle, 'aria-labelledby': 'hub-bot-feishu-title' }, rows);
+          return h('section', { id: 'hub-bot-feishu', style: sectionStyle, 'aria-labelledby': 'hub-bot-feishu-title' },
+            h(SettingsForm, { t: t, form: form, title: t('feishuSection'), headingId: 'hub-bot-feishu-title' },
+              h('label', { style: { display: 'flex', gap: '8px', alignItems: 'center', fontWeight: 600, fontSize: '13px' } },
+                h('input', { type: 'checkbox', checked: form.values.enabled, onChange: ev => form.change('enabled', ev.target.checked) }),
+                t('feishuEnableSwitch')),
+              h('p', { style: settingsHintStyle }, t('feishuOfficialEnableHowto'))),
+            h('p', { style: settingsHintStyle }, t('feishuOfficialSource') + (fs.sourceId || '—')),
+            h('p', { role: 'status', style: settingsHintStyle }, t(connection.label)),
+            fs.error ? h('p', { role: 'alert', style: { color: TONES.red.fg } }, fs.error) : null);
         }
 
         // GitHub 监听管理块（round 34）：面板此前完全没有 GitHub 区块——状态卡不可点、看不到监听清单。
@@ -2169,26 +1997,93 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
         var divisionVerdictLabel = { pass: 'divisionPassed', return: 'divisionReturned', 'needs-decision': 'divisionDecision' };
         var feishuReportLabel = { pending: 'feishuReportPending', publishing: 'feishuReportPublishing',
           unknown: 'feishuReportUnknown', sent: 'feishuReportSent', failed: 'feishuReportFailed' };
+        var feishuFollowupLabel = { organizing: 'feishuFollowupOrganizing', queued: 'feishuFollowupQueued',
+          unconfirmed: 'feishuFollowupUnknown', sent: 'feishuFollowupSent', 'needs-clarification': 'feishuFollowupClarify' };
+        var feishuFollowupReason = { 'incomplete-content': 'feishuFollowupIncomplete',
+          'analysis-unavailable': 'feishuFollowupAnalysisUnavailable', 'topic-mismatch': 'feishuFollowupTopicMismatch',
+          'unverified-reference': 'feishuFollowupUnverified', 'division-mismatch': 'feishuFollowupDivisionMismatch',
+          'stale-round': 'feishuFollowupStale', 'parent-summary': 'feishuFollowupParentSummary',
+          'division-unavailable': 'feishuFollowupDivisionUnavailable', 'organizer-no-result': 'feishuFollowupNoResult' };
+        var feishuDiscussionLabel = { queued: 'feishuDiscussionQueued', unconfirmed: 'feishuDiscussionUnknown',
+          sent: 'feishuDiscussionSent', 'pending-review': 'feishuDiscussionReview',
+          failed: 'feishuDiscussionFailed', recorded: 'feishuDiscussionRecorded' };
 
         function TicketFeishuReports({ report }) {
           var t = scoped.locale.bind(NS);
-          var unknown = report.deliveries.filter(row => row.deliveryStatus === 'unknown').length;
+          var unknown = report.deliveries.filter(row => row.deliveryStatus === 'unknown').length
+            + (report.discussion?.replies.filter(row => row.state === 'unknown').length ?? 0);
           return h('details', { style: { overflowWrap: 'anywhere' } },
             h('summary', null, t('feishuRoundReports') + (unknown ? ' · ' + t('feishuReportUnknown') + ' ' + unknown : '')),
             report.origin ? h('p', null, [t('feishuOriginalTopic'), report.origin.chatId, report.origin.threadId, report.origin.rootId].join(' · ')) : null,
             h('ul', null, report.deliveries.map(row => h('li', { key: row.id },
               [row.resultVersion ? t('feishuFinalSummary') : row.divisionId + ' · ' + fill(t('divisionRound'), row.round)
-                + ' · ' + t(divisionVerdictLabel[row.decision]), t(feishuReportLabel[row.deliveryStatus] || 'feishuReportUnknown'),
-              row.receipt?.messageIds?.join(', ') || row.operationId].join(' · ')))));
+                + ' · ' + t(divisionVerdictLabel[row.decision]),
+              t(row.awaitingSummary ? 'feishuReportAwaitingSummary' : feishuReportLabel[row.deliveryStatus] || 'feishuReportUnknown'),
+              row.receipt?.messageIds?.join(', ') || row.operationId].join(' · ')))),
+            report.followups?.length ? h('div', null, h('p', null, t('feishuFollowups')),
+              h('ol', null, report.followups.map(row => h('li', { key: row.triggerId },
+                h('details', { 'data-hb-feishu-followup': row.triggerId },
+                  h('summary', null, t('feishuFollowup') + ' · ' + (feishuFollowupLabel[row.state]
+                    ? t(feishuFollowupLabel[row.state]) : row.state || t('feishuFollowupStateUnknown'))),
+                  h('p', null, t('feishuFollowupMessageId') + ' · ' + (row.messageId || row.messageKey || row.triggerId)),
+                  row.at ? h('p', null, t('feishuFollowupTime') + ' · ' + new Date(row.at).toLocaleString()) : null,
+                  typeof row.message === 'string' ? h('p', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
+                    t('feishuFollowupText') + ' · ' + row.message) : null,
+                  row.reference?.messageId ? h('p', null,
+                    t(row.reference.messageId === report.origin?.rootId ? 'feishuFollowupRootParent' : 'feishuFollowupParent')
+                      + ' · ' + row.reference.messageId) : null,
+                  row.target?.divisionId ? h('p', null, t('feishuFollowupDivision') + ' · ' + row.target.divisionId) : null,
+                  row.target?.analysisId ? h('p', null, t('feishuFollowupAnalysis') + ' · ' + row.target.analysisId) : null,
+                  Number.isSafeInteger(row.target?.round) ? h('p', null, t('feishuFollowupRound') + ' · '
+                    + fill(t('divisionRound'), row.target.round)) : null,
+                  row.target?.sessionId ? h('p', null, t('feishuFollowupSession') + ' · ' + row.target.sessionId) : null,
+                  row.reason ? h('p', null, t('feishuFollowupReason') + ' · '
+                    + (feishuFollowupReason[row.reason] ? t(feishuFollowupReason[row.reason]) : row.reason)) : null))))) : null,
+            report.discussion ? h('div', { 'data-hb-feishu-discussion': '' },
+              h('p', null, [t('feishuDiscussion'), report.discussion.threadId, report.discussion.rootId].join(' · ')),
+              h('ul', null, report.discussion.replies.map(row => h('li', { key: row.triggerId },
+                [t('feishuDiscussionReply') + ' ' + (row.messageId || row.triggerId),
+                  t(row.operationId ? feishuReportLabel[row.state] || 'feishuReportUnknown'
+                    : feishuDiscussionLabel[row.state] || 'feishuDiscussionQueued'),
+                  row.receipt?.messageIds?.join(', ') || row.operationId,
+                  row.sessionId && (t('feishuDiscussionSession') + ' · ' + row.sessionId)].filter(Boolean).join(' · '))))) : null);
         }
 
-        function TicketGitHubResult({ ticket, refresh }) {
+        function FeishuSummaryField({ t, disabled }) {
+          return h(SettingsField, { label: t('feishuClosureSummary') },
+            h('input', { type: 'text', name: 'feishuSummary', required: true, maxLength: 300,
+              pattern: '.*\\S.*', disabled, style: settingsInputStyle }));
+        }
+
+        function TicketGitHubCi({ runs }) {
+          const t = scoped.locale.bind(NS);
+          const names = { queued: 'githubCiQueued', in_progress: 'githubCiRunning', completed: 'githubCiCompleted',
+            waiting: 'githubCiWaiting', pending: 'githubCiPending', requested: 'githubCiRequested',
+            success: 'githubCiSuccess', failure: 'githubCiFailure', cancelled: 'githubCiCancelled', timed_out: 'githubCiTimeout',
+            neutral: 'githubCiNeutral', skipped: 'githubCiSkipped', action_required: 'githubCiAction', stale: 'githubCiStale',
+            startup_failure: 'githubCiStartupFailure', other: 'githubCiOther' };
+          return h('details', { style: { overflowWrap: 'anywhere' } },
+            h('summary', null, fill(t('githubCiRecords'), runs.length)),
+            h('ol', null, runs.map(run => {
+              const label = [run.repo, fill(t('githubCiRun'), run.runId), fill(t('githubCiAttempt'), run.runAttempt)].filter(Boolean).join(' · ');
+              const link = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+\/attempts\/\d+$/.test(run.url ?? '')
+                ? h('a', { href: run.url, target: '_blank', rel: 'noopener noreferrer' }, label) : label;
+              const state = [t(names[run.status] ?? 'githubCiOther'), run.conclusion && t(names[run.conclusion] ?? 'githubCiOther'),
+                run.historical && t('githubCiHistorical')].filter(Boolean).join(' · ');
+              return h('li', { key: run.triggerId }, link, ' · ' + state + ' · ',
+                h('time', { dateTime: run.updatedAt }, new Date(run.updatedAt).toLocaleString()),
+                ' · ', h('code', { title: run.headSha }, run.headSha?.slice(0, 12)));
+            })));
+        }
+
+        function TicketGitHubResult({ ticket, refresh, disabled }) {
           var t = scoped.locale.bind(NS);
           var github = ticket.githubResult;
           var [links, setLinks] = React.useState((github?.targets ?? []).map(target => target.url).join('\n'));
           var [primary, setPrimary] = React.useState(github?.primary ?? '');
           var [summary, setSummary] = React.useState('');
           var [evidence, setEvidence] = React.useState('');
+          var [bindingEdited, setBindingEdited] = React.useState(false);
           var [operation, setOperation] = React.useState(false);
           var [error, setError] = React.useState('');
           var [saved, setSaved] = React.useState(false);
@@ -2198,17 +2093,30 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           var delivery = github?.delivery;
           var history = (ticket.roundHistory ?? []).filter(entry => entry.githubResult);
           var hasUnconfirmedHistory = history.some(entry => entry.githubResult.state === 'unknown');
-          var preparing = github?.primary && ticket.stage === 'done' && ticket.resultVersion && !delivery;
+          var expired = delivery?.state === 'draft' && Date.parse(delivery.expiresAt) <= Date.now();
+          var reprepare = expired || delivery?.canPrepareAgain;
+          var preparing = github?.primary && ticket.stage === 'done' && ticket.resultVersion && (!delivery || reprepare);
           var closing = github?.primary && ticket.stage === 'person/review' && !ticket.divisions;
+          var sendFeishu = closing && ticket.requiresFeishuSummary;
+          var submissionLabel = reprepare ? 'githubResultRefreshDraft' : preparing ? 'githubResultPrepare'
+            : sendFeishu ? 'feishuClose' : 'topicClose';
           var labels = { draft: 'githubResultDraft', pending: 'githubResultPending', published: 'githubResultPublished',
             unknown: 'githubResultUnknown', failed: 'githubResultFailed', superseded: 'githubResultSuperseded' };
-          async function invoke(call) {
-            if (operation) return;
+          var bindingSnapshot = JSON.stringify([(github?.targets ?? []).map(target => target.url), github?.primary ?? '']);
+          React.useEffect(() => {
+            if (!bindingEdited) {
+              setLinks((github?.targets ?? []).map(target => target.url).join('\n'));
+              setPrimary(github?.primary ?? '');
+            }
+          }, [bindingSnapshot]);
+          async function invoke(call, onSuccess) {
+            if (operation || disabled) return;
             setOperation(true);
             setSaved(false);
             setError('');
             try {
               unwrap(await call());
+              if (onSuccess) onSuccess();
               setSaved(true);
               refresh();
             } catch (failure) { setError(failure?.message ?? String(failure)); }
@@ -2218,7 +2126,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             event.preventDefault();
             void invoke(() => scoped.remote.hubBotSettings.githubResultAction({
               action: 'bind', ticketId: ticket.id, targets, primary: selected || null,
-            }));
+            }), () => setBindingEdited(false));
           }
           function decide(event) {
             event.preventDefault();
@@ -2230,17 +2138,18 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                 evidenceControl.reportValidity();
                 return;
               }
-              if (!window.confirm(t('githubResultPrepareConfirm') + '\n\n' + github.primary)) return;
+              if (!window.confirm(t(reprepare ? 'githubResultRefreshConfirm' : 'githubResultPrepareConfirm') + '\n\n' + github.primary)) return;
               void invoke(() => scoped.remote.hubBotSettings.githubResultAction({
                 action: 'prepare', ticketId: ticket.id, resultVersion: ticket.resultVersion, target: github.primary,
                 githubPublicSummary: summary.trim(), githubPublicEvidence: publicEvidence,
               }));
               return;
             }
-            if (!window.confirm(t('topicClose') + ' · ' + github.primary)) return;
+            var feishuSummary = sendFeishu ? new FormData(event.currentTarget).get('feishuSummary')?.trim() : undefined;
+            if (!window.confirm(t(submissionLabel) + ' · ' + github.primary)) return;
             void invoke(() => scoped.remote.hubBotSettings.resolveTicket({ ticketId: ticket.id, resolution: 'accept',
               round: ticket.round, ...(summary.trim() && { githubPublicSummary: summary.trim() }),
-              githubPublicEvidence: publicEvidence,
+              githubPublicEvidence: publicEvidence, ...(feishuSummary && { feishuSummary }),
             }));
           }
           function act(action, receipt) {
@@ -2258,15 +2167,17 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             github?.primary ? h('p', null, t('githubResultPrimary') + ' · ',
               h('a', { href: github.primary, target: '_blank', rel: 'noopener noreferrer' }, github.primary)) : null,
             h('form', { onSubmit: submit },
-              h('fieldset', { disabled: operation },
+              h('fieldset', { disabled: operation || disabled },
                 h(SettingsField, { label: t('githubResultTargets') },
-                  h('textarea', { rows: 3, style: settingsInputStyle, value: links, onChange: event => setLinks(event.target.value) })),
+                  h('textarea', { rows: 3, style: settingsInputStyle, value: links,
+                    onChange: event => { setLinks(event.target.value); setBindingEdited(true); } })),
                 h(SettingsField, { label: t('githubResultPrimary') },
-                  h('select', { value: selected, disabled: targets.length === 0, onChange: event => setPrimary(event.target.value) },
+                  h('select', { value: selected, disabled: targets.length === 0,
+                    onChange: event => { setPrimary(event.target.value); setBindingEdited(true); } },
                     h('option', { value: '' }, '—'), targets.map(url => h('option', { key: url, value: url }, url)))),
                 h('button', { type: 'submit', style: settingsButtonStyle, disabled: targets.length > 0 && !selected }, t('githubResultBind')))),
-            preparing || closing ? h('form', { onSubmit: decide, 'aria-label': t(preparing ? 'githubResultPrepare' : 'topicClose') },
-              h('fieldset', { disabled: operation },
+            preparing || closing ? h('form', { method: 'post', onSubmit: decide, 'aria-label': t(submissionLabel) },
+              h('fieldset', { disabled: operation || disabled },
                 h(SettingsField, { label: t(preparing ? 'githubResultPublicSummary' : 'githubResultSummary') },
                   h('input', { type: 'text', name: 'githubPublicSummary', value: summary, maxLength: 300,
                     required: Boolean(preparing), pattern: preparing ? '.*\\S.*' : undefined, style: settingsInputStyle,
@@ -2277,26 +2188,31 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                       event.target.setCustomValidity('');
                       setEvidence(event.target.value);
                     } })),
-                h('button', { type: 'submit', style: settingsButtonStyle }, t(preparing ? 'githubResultPrepare' : 'topicClose')))) : null,
-            h('p', { role: 'status' }, delivery ? deliveryStatus(delivery)
+                sendFeishu ? h(FeishuSummaryField, { t }) : null,
+                h('button', { type: 'submit', style: settingsButtonStyle }, t(submissionLabel)))) : null,
+            h('p', { role: 'status' }, expired ? t('githubResultDraftExpired') : delivery ? deliveryStatus(delivery)
               : saved ? t('githubResultSaved') : ''),
             delivery?.state === 'pending' && hasUnconfirmedHistory
               ? h('p', null, t('githubResultWaitingPrevious')) : null,
             error ? h('p', { role: 'alert' }, error) : null,
             delivery?.url ? h('a', { href: delivery.url, target: '_blank', rel: 'noopener noreferrer' }, t('githubResultPublished')) : null,
             delivery?.draft && delivery.state === 'draft' ? h('pre', { style: { whiteSpace: 'pre-wrap' } }, delivery.draft) : null,
-            delivery?.state === 'draft' && Date.parse(delivery.expiresAt) > Date.now()
-              ? h('button', { type: 'button', disabled: operation, style: settingsButtonStyle,
+            delivery?.state === 'draft' && !expired
+              ? h('button', { type: 'button', disabled: operation || disabled, style: settingsButtonStyle,
                 onClick: () => act('publish', delivery) }, t('githubResultPublish')) : null,
             ['pending', 'unknown'].includes(delivery?.state)
-              ? h('button', { type: 'button', disabled: operation, style: settingsButtonStyle,
+              ? h('button', { type: 'button', disabled: operation || disabled, style: settingsButtonStyle,
                 onClick: () => delivery.state === 'unknown' ? act('reconcile', delivery) : refresh() },
               delivery.state === 'unknown' ? t('githubResultReconcile') : t('refresh')) : null,
             history.length ? h('ul', null, history.map(({ round, githubResult: receipt }) => h('li', { key: round },
               fill(t('divisionRound'), round) + ' · ' + deliveryStatus(receipt) + ' · ',
               h('a', { href: receipt.url ?? receipt.target, target: '_blank', rel: 'noopener noreferrer' }, receipt.url ?? receipt.target),
-              receipt.state === 'unknown' ? h('button', { type: 'button', disabled: operation, style: settingsButtonStyle,
+              receipt.state === 'unknown' ? h('button', { type: 'button', disabled: operation || disabled, style: settingsButtonStyle,
                 onClick: () => act('reconcile', receipt) }, t('githubResultReconcile')) : null))) : null);
+        }
+
+        function topicExecutionSession(entry) {
+          return entry?.topicExecutionResult?.sessionId ?? (entry?.topicWait?.kind === 'execution' && entry.topicWait.sessionId);
         }
 
         function TicketDivisions({ divisions, onOpen }) {
@@ -2335,21 +2251,39 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           var t = scoped.locale.bind(NS);
           var [reading, setReading] = React.useState(null);
           var [attempt, retry] = React.useState(0);
+          var matches = value => value?.ticketId === ticket.id && value?.generationId === generationId && value?.ownerId === ownerId;
           React.useEffect(function () {
             var current = true;
-            setReading(null);
+            var pending = false;
+            var watchFeishu = false;
+            setReading(value => matches(value) ? value : null);
             if (!generationId) return;
-            void scoped.remote.hubBotSettings.ticketDetail(ticket.id).then(unwrap).then(detail => {
-              if (!detail || (ownerId && detail.owner !== ownerId)) throw new Error(t('ticketUnavailable'));
-              if (current) setReading({ detail });
-            }).catch(error => { if (current) setReading({ error: error?.message ?? String(error) }); });
-            return () => { current = false; };
+            function load() {
+              if (pending) return;
+              pending = true;
+              void scoped.remote.hubBotSettings.ticketDetail(ticket.id).then(unwrap).then(detail => {
+                if (!detail || (ownerId && detail.owner !== ownerId)) throw new Error(t('ticketUnavailable'));
+                watchFeishu = Boolean(detail.feishuReport);
+                if (current) setReading({ detail, ticketId: ticket.id, generationId, ownerId });
+              }).catch(error => { if (current) setReading(value => ({
+                ...(matches(value) && value.detail ? { detail: value.detail } : null),
+                error: error?.message ?? String(error), ticketId: ticket.id, generationId, ownerId,
+              })); })
+                .finally(() => { pending = false; });
+            }
+            load();
+            function poll() { if (watchFeishu && !document.hidden) load(); }
+            var timer = setInterval(poll, 5000);
+            document.addEventListener('visibilitychange', poll);
+            return () => { current = false; clearInterval(timer); document.removeEventListener('visibilitychange', poll); };
           }, [ticket.id, ticket.updatedAt, generationId, attempt, ownerId]);
           if (!generationId) return h('p', { role: 'status' }, t('monitorDisconnected'));
-          if (reading?.error) return h('div', null, h('p', { role: 'alert' }, t('loadFailed') + ' · ' + reading.error),
-            h('button', { type: 'button', style: settingsButtonStyle, onClick: () => retry(value => value + 1) }, t('retry')));
-          return reading?.detail ? render(reading.detail, () => retry(value => value + 1))
-            : h('p', { role: 'status', style: settingsHintStyle }, t('loading'));
+          var view = matches(reading) ? reading : null;
+          return h(React.Fragment, null,
+            view?.error ? h('div', { key: 'error' }, h('p', { role: 'alert' }, t('loadFailed') + ' · ' + view.error),
+              h('button', { type: 'button', style: settingsButtonStyle, onClick: () => retry(value => value + 1) }, t('retry'))) : null,
+            view?.detail ? render(view.detail, () => retry(value => value + 1), Boolean(view.error))
+              : h('p', { role: 'status', style: settingsHintStyle }, t('loading')));
         }
 
         function RunHistoryRow({ run, onTask, onWorker, ticketIds, t }) {
@@ -2611,6 +2545,16 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           return new URL(window.location.href).searchParams.get('hubBotWorkspace') || '';
         }
 
+        function linkedWorkspaceTarget() {
+          var params = new URL(window.location.href).searchParams;
+          var keys = ['hubBotWorkspace', 'hubBotTicket', 'hubBotRound', 'hubBotVersion'];
+          if (keys.some(key => params.getAll(key).length !== 1 || !params.get(key))) return null;
+          var round = params.get('hubBotRound');
+          if (!/^[1-9][0-9]*$/.test(round) || !Number.isSafeInteger(Number(round))) return null;
+          return { ownerId: params.get('hubBotWorkspace'), ticketId: params.get('hubBotTicket'),
+            round: Number(round), resultVersion: params.get('hubBotVersion') };
+        }
+
         function useOwnerWorkspace(ownerId, generationId) {
           var address = React.useMemo(() => ownerId && generationId ? { ownerId, generationId } : null, [ownerId, generationId]);
           var active = React.useRef(null);
@@ -2780,7 +2724,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           var navigationRef = React.useRef(null);
           var [workspaceOwnerId, setWorkspaceOwnerId] = React.useState(linkedWorkspaceOwner);
           var [panelPage, setPanelPage] = React.useState(workspaceOwnerId ? ownerWorkspacePage : boardSections[0][0]);
-          var [workspaceTarget, setWorkspaceTarget] = React.useState(null);
+          var [workspaceTarget, setWorkspaceTarget] = React.useState(linkedWorkspaceTarget);
           var workspaceHeading = React.useRef(null);
           var workspaceCard = React.useRef(null);
           var workspaceTicketError = React.useRef(null);
@@ -2806,16 +2750,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             var target = workspaceCard.current || workspaceTicketError.current;
             if (target) focusBoardTarget(target);
           }, [workspaceTarget, workspaceId]);
-
-          var [selfTestResult, setSelfTestResult] = React.useState(null);
-          var selfTestBusy = selfTestResult?.stage === 'starting' || selfTestResult?.stage === 'waiting';
-          var selfTestRun = React.useRef(null);
-          React.useEffect(function () {
-            return function () {
-              clearTimeout(selfTestRun.current?.timer);
-              selfTestRun.current = null;
-            };
-          }, []);
 
           var [ticketOperation, setTicketOperation] = React.useState(null);
           var [ticketFeedback, setTicketFeedback] = React.useState(null);
@@ -2921,64 +2855,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             return function () { clearTimeout(timer); };
           }, [monitor.receivedAt]);
 
-          function finishSelfTest(run, stage, label, detail) {
-            if (selfTestRun.current !== run) return;
-            clearTimeout(run.timer);
-            selfTestRun.current = null;
-            setSelfTestResult({ stage: stage, label: label, detail: detail });
-          }
-          function pollSelfTest(run) {
-            if (selfTestRun.current !== run) return;
-            if (run.polls-- === 0) {
-              finishSelfTest(run, 'error', 'selfTestTimeout');
-              return;
-            }
-            var generationId = generationSource.getSnapshot()?.id;
-            scoped.remote.hubBotSettings.overview().then(function (raw) {
-              if (selfTestRun.current !== run) return;
-              if (generationSource.getSnapshot()?.id !== generationId) {
-                run.timer = setTimeout(function () { pollSelfTest(run); }, 2500);
-                return;
-              }
-              var ov = unwrap(raw);
-              var result = ov?.selfTests?.find(test => test.id === run.triggerId);
-              if (result?.dropped) {
-                finishSelfTest(run, 'error', 'selfTestDropped', result.dropped);
-              } else if (result?.reply?.state === 'sent') {
-                publishOverview(ov, generationId);
-                finishSelfTest(run, 'success', 'selfTestPassed');
-              } else if (result?.reply?.state === 'failed') {
-                publishOverview(ov, generationId);
-                finishSelfTest(run, 'error', 'selfTestDeliveryFailed', result.reply.lastError);
-              } else {
-                run.timer = setTimeout(function () { pollSelfTest(run); }, 2500);
-              }
-            }).catch(function () {
-              if (selfTestRun.current === run) run.timer = setTimeout(function () { pollSelfTest(run); }, 2500);
-            });
-          }
-          function runSelfTest() {
-            if (selfTestRun.current || !window.confirm(t('selfTestConfirm'))) return;
-            var run = { polls: 24 };
-            selfTestRun.current = run;
-            setSelfTestResult({ stage: 'starting', label: 'selfTestStarting' });
-            scoped.remote.hubBotSettings.selfTest().then(function (raw) {
-              if (selfTestRun.current !== run) return;
-              if (raw?.ok === false) throw new Error(raw.error?.message || t('selfTestFailed'));
-              var result = unwrap(raw);
-              if (result?.dropped) {
-                finishSelfTest(run, 'error', 'selfTestDropped', result.dropped);
-                return;
-              }
-              if (!result?.triggerId) throw new Error(t('selfTestFailed'));
-              run.triggerId = result.triggerId;
-              setSelfTestResult({ stage: 'waiting', label: 'selfTestInjected' });
-              pollSelfTest(run);
-            }).catch(function (error) {
-              finishSelfTest(run, 'error', 'selfTestFailed', error?.message);
-            });
-          }
-
           var refreshView = function () {
             var readId = ++viewReadId.current;
             scoped.remote.hubBotSettings.read().then(unwrap)
@@ -3050,7 +2926,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             }
           }
 
-          async function resolve(tk, resolution, scope) {
+          async function resolve(tk, resolution, scope, feishuSummary) {
             if (ticketInFlight.current || (scope.startsWith('owner:') && (workspace.error || !workspace.isCurrent()))) return;
             var labels = {
               confirm: ['confirmBtn', 'confirmDone'], reject: ['rejectBtn', 'rejectDone'],
@@ -3064,14 +2940,15 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             var message = resolution === 'answer' ? (answers[draftKey] || '').trim() : '';
             if (resolution === 'answer') {
               if (!message) return;
-            } else if (!window.confirm(t(actionLabel) + ' · ' + (resolution === 'accept'
+            } else if (!feishuSummary && !window.confirm(t(actionLabel) + ' · ' + (resolution === 'accept'
               ? [tk.round && fill(t('divisionRound'), tk.round), tk.id].filter(Boolean).join(' · ')
               : tk.pendingConfirm?.text || tk.message || tk.id))) return;
             startTicketOperation({ scope });
             var feedback = { ticket: tk.message || tk.id };
             try {
               var result = await sendTicketResolution({ ticketId: tk.id, resolution, ...decisionId(tk),
-                ...(resolution === 'accept' && { round: tk.round }), ...(message ? { message } : {}) });
+                ...(resolution === 'accept' && { round: tk.round, ...(feishuSummary && { feishuSummary }) }),
+                ...(message ? { message } : {}) });
               if (resolution === 'answer') setAnswers(function (current) {
                 var next = { ...current };
                 delete next[draftKey];
@@ -3169,7 +3046,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
           var feishu = view.feishu || {};
           var fs = overview.health?.feishu || feishu.status || {};
           var feishuStatus = feishuPresentation(fs.enabled ?? feishu.enabled, fs);
-          var feishuOn = feishuStatus.stage === 'done';
           var feishuText = t(feishuStatus.label);
           var github = overview.health?.github || view.github?.status || view.github || {};
           var followed = github.followed || [];
@@ -3688,7 +3564,16 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
               actions.push(actionButton('retry', 'retryTicketBtn', TONES.blue));
             }
             if ((tk.topicSessionId || tk.canBindGitHubResult) && !tk.githubResultLinked && reviewing) {
-              actions.push(actionButton('accept', 'topicClose', TONES.green));
+              if (tk.requiresFeishuSummary) {
+                actions.push(h('form', { key: 'feishu-accept', method: 'post', 'aria-label': t('feishuClose'),
+                  onSubmit: event => {
+                    event.preventDefault();
+                    var summary = new FormData(event.currentTarget).get('feishuSummary')?.trim();
+                    if (summary) void resolve(tk, 'accept', scope, summary);
+                  }, style: { minWidth: 0, maxWidth: '100%' } },
+                  h(FeishuSummaryField, { t, disabled: disableTicketActions }),
+                  h('button', { type: 'submit', disabled: disableTicketActions, style: settingsButtonStyle }, t('feishuClose'))));
+              } else actions.push(actionButton('accept', 'topicClose', TONES.green));
             } else if (tk.stage === 'person/answer' || reviewing) {
               var inputLabel = t(reviewing ? 'reworkPlaceholder' : 'answerPlaceholder');
               var draftKey = answerDraftKey(tk);
@@ -3718,7 +3603,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
               rows.push(h('p', { key: 'session-error', role: 'alert', style: settingsHintStyle },
                 t('openSessionFailed') + ' · ' + ownerSessionError.message));
             }
-            function renderFacts(detail, refreshDetails) {
+            function renderFacts(detail, refreshDetails, stale) {
               var evs = [];
               if (detail.createdAt) evs.push({ at: detail.createdAt, tone: 'muted', label: t('tlCreated'), detail: detail.authorization ? detail.authorization.actor + ' · ' + detail.authorization.source : null });
               (detail.assignments || []).forEach(function (a) {
@@ -3735,26 +3620,52 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                 failed: 'topicMemoryFailed', saved: 'topicMemorySaved' };
               const memoryStatus = memory => memory && h('p', null, h('strong', null, t('topicMemory')), ' · ',
                 t(memoryLabels[memory.status] ?? 'topicMemoryUnknown'), memory.uri ? ' · ' + memory.uri : null);
+              const executionButton = entry => {
+                const sessionId = topicExecutionSession(entry);
+                return sessionId && canOpenOwnerSession ? h(React.Fragment, null, h('button', { type: 'button', style: settingsButtonStyle,
+                  onClick: async () => {
+                    if (inWorkspace && !workspace.isCurrent()) return;
+                    setOwnerSessionError(null);
+                    try { await openSessionById(sessionId); }
+                    catch (error) { setOwnerSessionError({ ownerId: tk.owner, sessionId, message: error?.message || String(error) }); }
+                  },
+                }, fill(t('topicExecutionOpen'), entry.round)), ownerSessionError?.sessionId === sessionId
+                  ? h('p', { role: 'alert' }, t('openSessionFailed') + ' · ' + ownerSessionError.message) : null) : null;
+              };
               const experience = detail.report?.experience;
+              const sourceTarget = inWorkspace && isTarget && workspaceTarget?.round ? workspaceTarget : null;
+              const sourceFound = sourceTarget && detail.owner === sourceTarget.ownerId && detail.id === sourceTarget.ticketId
+                && (detail.round === sourceTarget.round && detail.resultVersion === sourceTarget.resultVersion
+                  || detail.roundHistory?.some(entry => entry.round === sourceTarget.round && entry.resultVersion === sourceTarget.resultVersion));
               return h(React.Fragment, null,
+                sourceTarget && !sourceFound ? h('p', { role: 'alert' }, t('topicMemorySourceUnavailable')) : null,
                 detail.message ? h('div', { style: { marginTop: '6px', overflowWrap: 'anywhere' } },
                   h('strong', null, t('messageOriginal')), h('p', { style: { margin: '3px 0', whiteSpace: 'pre-wrap' } }, detail.message)) : null,
                 detail.topicSessionId ? h('div', { style: { overflowWrap: 'anywhere' } },
                   h('strong', null, fill(t('divisionRound'), detail.round)),
                   detail.assignment ? h('p', { style: { whiteSpace: 'pre-wrap' } }, t('topicAssignment') + ' · ' + detail.assignment) : null,
-                  memoryStatus(detail.memory),
+                  executionButton(detail), memoryStatus(detail.memory),
                   experience ? h('dl', null,
                     h('dt', null, t('topicMemoryCause')), h('dd', null, experience.cause),
                     h('dt', null, t('topicMemoryMethod')), h('dd', null, experience.method),
                     h('dt', null, t('topicMemoryConditions')), h('dd', null, experience.conditions)) : null,
                   detail.stage === 'done' && detail.report?.evidence ? h('p', null, t('topicReopenHint'), ' ',
                     h('code', null, '续办 ' + detail.id + '：' + t('topicNewWork'))) : null,
-                  (detail.roundHistory ?? []).map(entry => h('details', { key: entry.round, style: { marginTop: '6px' } },
+                  (detail.roundHistory ?? []).map(entry => h('details', { key: entry.round, style: { marginTop: '6px' },
+                    open: openTicketDetails[detailKey + ':round:' + entry.round]
+                      ?? Boolean(sourceFound && sourceTarget.round === entry.round && sourceTarget.resultVersion === entry.resultVersion),
+                    onToggle: event => {
+                      if (event.target !== event.currentTarget) return;
+                      var key = detailKey + ':round:' + entry.round;
+                      var open = event.currentTarget.open;
+                      setOpenTicketDetails(current => current[key] === open ? current : { ...current, [key]: open });
+                    },
+                  },
                     h('summary', null, fill(t('divisionRound'), entry.round) + ' · ' + t('topicRoundClosed')),
                     entry.assignment ? h('p', { style: { whiteSpace: 'pre-wrap' } }, t('topicAssignment') + ' · ' + entry.assignment) : null,
                     h(TicketReport, { report: entry.report, copied: copiedId === 'rp:' + detail.id + ':' + entry.round,
                       copy: text => copyText(text, 'rp:' + detail.id + ':' + entry.round) }),
-                    memoryStatus(entry.memory),
+                    executionButton(entry), memoryStatus(entry.memory),
                     entry.closedAt ? h('time', { dateTime: entry.closedAt }, new Date(entry.closedAt).toLocaleString()) : null))) : null,
                 detail.divisions?.length ? h(TicketDivisions, { divisions: detail.divisions,
                   onOpen: canOpenOwnerSession ? async sessionId => {
@@ -3765,8 +3676,9 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                   t(divisionDeliveryLabel[detail.summaryDelivery.state] || 'divisionUnknown'),
                   detail.summaryDelivery.reason ? ' · ' + detail.summaryDelivery.reason : null) : null,
                 detail.feishuReport ? h(TicketFeishuReports, { report: detail.feishuReport }) : null,
+                detail.githubCi?.length ? h(TicketGitHubCi, { runs: detail.githubCi }) : null,
                 detail.canBindGitHubResult ? h(TicketGitHubResult, { key: detail.id + ':' + (detail.resultVersion ?? detail.round ?? ''),
-                  ticket: detail, refresh: refreshDetails }) : null,
+                  ticket: detail, refresh: refreshDetails, disabled: stale }) : null,
                 detail.deferred?.answer ? h('p', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } },
                   h('strong', null, t('deferredAnswer')), ' · ', detail.deferred.answer) : null,
               h('div', { style: { marginTop: '6px', paddingLeft: '4px', display: 'flex', flexDirection: 'column' } },
@@ -3996,8 +3908,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                 h('h2', { id: 'hub-bot-overview-title', tabIndex: -1, className: 'hb-scroll-target', style: { fontSize: '17px', fontWeight: 600, margin: 0 } }, t('title')),
                 view.version ? h('span', { style: { fontSize: '11px', fontFamily: 'monospace', color: 'var(--dsw-alias-label-secondary)' } }, 'v' + view.version) : null),
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                h('button', { type: 'button', onClick: runSelfTest, disabled: selfTestBusy || !feishuOn,
-                  'aria-describedby': 'hub-bot-self-test-status', style: settingsButtonStyle }, t('selfTestBtn')),
                 h('button', { type: 'button', onClick: load, disabled: refreshing, title: t('refreshHint'), style: settingsButtonStyle }, t(refreshing ? 'monitorRefreshing' : 'refreshBtn')))),
             h('div', { id: 'hub-bot-freshness', role: 'status', 'data-stale': Boolean(monitorStale),
               style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 10px', margin: '0 0 8px',
@@ -4011,9 +3921,6 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                 connectionState === 'connecting' ? t('monitorReconnecting') : !generation ? t('monitorDisconnected')
                   : monitor.error ? t('monitorReadFailed') + ' · ' + monitor.error : t('monitorWaiting')) : null,
               settingsReadError ? h('span', { style: settingsHintStyle }, t('monitorSettingsFailed') + ' · ' + settingsReadError) : null),
-            h('div', { id: 'hub-bot-self-test-status', role: 'status', style: { margin: '0 0 14px', fontSize: '12px',
-              color: selfTestResult?.stage === 'error' ? TONES.red.fg : selfTestResult?.stage === 'success' ? TONES.green.fg : 'inherit',
-            } }, selfTestResult ? t(selfTestResult.label) + (selfTestResult.detail ? ' · ' + selfTestResult.detail : '') : t(feishuOn ? 'selfTestHint' : 'selfTestNeedsConnection')),
              h('div', { style: cardRowStyle },
                statusCard('hub-bot-needs-title', 'needsCard', String(needs.length), needs.length > 0 ? TONES.amber.fg : TONES.green.fg,
                  h('span', { style: cardSubStyle }, needsCardSub)),
@@ -4202,7 +4109,7 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                sectionDivider(t('connectionsSection'), 'hub-bot-connections'),
                h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 350px), 1fr))',
                  alignItems: 'start', gap: '16px', maxWidth: '1080px' } },
-                 h(FeishuSection, { view: view, status: fs, onRefresh: refreshView, onSaved: settingsSaved }),
+                 h(FeishuSection, { view: view, status: fs, onSaved: settingsSaved }),
                  h(GithubSection, { view: view, status: github, onSaved: settingsSaved }))),
              h('div', { hidden: panelPage !== 'hub-bot-settings' },
                sectionDivider(t('settingsDivider'), 'hub-bot-settings'),
@@ -4252,36 +4159,69 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
             linkScope.effect(() => selectHubPanelWhenReady(linkScope, linkedWorkspaceOwner), 'hub-bot: owner workspace link');
           });
         } else if (topicLink || new URL(window.location.href).searchParams.has('hubBotOwner')) {
-          scoped.inject(['uiWorkspace', 'layout'], function (linkScope) {
+          scoped.inject(['uiWorkspace', 'layout', 'sessions'], function (linkScope) {
             linkScope.effect(function () {
               var current = true;
               var pendingGeneration;
               var unsubscribePanel;
+              var userIntervened = false;
+              var watchingInput = false;
+              function stopWatchingInput() {
+                if (!watchingInput) return;
+                watchingInput = false;
+                document.removeEventListener('pointerdown', noteUserInput, true);
+                document.removeEventListener('keydown', noteUserInput, true);
+              }
+              function noteUserInput(event) {
+                if (!event.isTrusted) return;
+                userIntervened = true;
+                stopWatchingInput();
+              }
+              function watchInput() {
+                if (watchingInput || userIntervened) return;
+                watchingInput = true;
+                document.addEventListener('pointerdown', noteUserInput, true);
+                document.addEventListener('keydown', noteUserInput, true);
+              }
               var generations = linkScope.connection.generation;
               async function openLinkedSession() {
                 var generationId = generations.getSnapshot()?.id;
                 var url = new URL(window.location.href);
                 var ownerId = url.searchParams.get('hubBotOwner');
                 var operationId = url.searchParams.get('hubBotSwitch');
+                var workId = url.searchParams.get('hubBotExecution');
+                var workRound = url.searchParams.get('hubBotRound');
                 var topicIds = url.searchParams.getAll('hubBotTopic');
-                if ((!topicIds.length && !ownerId) || !generationId || pendingGeneration === generationId) return;
+                if ((!topicIds.length && !ownerId) || !generationId || pendingGeneration === generationId || userIntervened) return;
                 pendingGeneration = generationId;
                 unsubscribePanel?.();
+                watchInput();
                 function currentLink() {
                   if (!current || generations.getSnapshot()?.id !== generationId) return null;
                   var latest = new URL(window.location.href);
-                  if (latest.pathname !== url.pathname) return null;
+                  if (latest.pathname !== url.pathname || latest.searchParams.get('hubBotExecution') !== workId
+                    || latest.searchParams.get('hubBotRound') !== workRound) return null;
                   var latestTopics = latest.searchParams.getAll('hubBotTopic');
                   if (latestTopics.length !== topicIds.length || latestTopics[0] !== topicIds[0]
                     || (!topicIds.length && (latest.searchParams.get('hubBotOwner') !== ownerId || latest.searchParams.get('hubBotSwitch') !== operationId))) return null;
                   return latest;
                 }
                 var t = linkScope.locale.bind(NS);
+                var linkStage = 'refresh';
                 try {
+                  await linkScope.sessions.refresh();
+                  if (!currentLink() || userIntervened) return;
+                  linkStage = 'resolve';
                   var sessionId;
                   if (topicIds.length) {
                     if (topicIds.length !== 1 || !topicIds[0]) throw new Error(t('feishuTopicLinkUnavailable'));
                     sessionId = unwrap(await linkScope.remote.hubBotSettings.resolveFeishuTopicLink(topicIds[0]))?.sessionId;
+                  } else if (workId !== null) {
+                    if (!workId || !/^[1-9][0-9]*$/.test(workRound) || operationId) throw new Error(t('ownerSessionUnavailable'));
+                    var ticket = unwrap(await linkScope.remote.hubBotSettings.ticketDetail(workId));
+                    if (ticket?.id !== workId || ticket.owner !== ownerId || !ticket.topicSessionId) throw new Error(t('ownerSessionUnavailable'));
+                    var entry = String(ticket.round) === workRound ? ticket : ticket.roundHistory?.find(row => String(row.round) === workRound);
+                    sessionId = topicExecutionSession(entry);
                   } else if (operationId) {
                     var operation = unwrap(await linkScope.remote.hubBotSettings.ownerSwitchAction({ action: 'status', ownerId, operationId }));
                     sessionId = operation?.ownerId === ownerId && operation.operationId === operationId && operation.committedAt ? operation.oldSessionId : null;
@@ -4289,8 +4229,9 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                     var owners = unwrap(await linkScope.remote.hubBotSettings.listOwners());
                     sessionId = owners.find(row => row.id === ownerId && !row.recycled)?.sessionId;
                   }
-                  if (!currentLink()) return;
+                  if (!currentLink() || userIntervened) return;
                   if (!sessionId) throw new Error(t('ownerSessionUnavailable'));
+                  linkStage = 'open';
                   linkScope.layout.beginNavigation?.();
                   await linkScope.uiWorkspace.openSession(sessionId);
                   var latest = currentLink();
@@ -4299,21 +4240,31 @@ function createTypertRemoteInfo(spec,zod){return new RemoteInfo(spec,zod)}var Re
                   else {
                     latest.searchParams.delete('hubBotOwner');
                     if (operationId) latest.searchParams.delete('hubBotSwitch');
+                    if (workId !== null) {
+                      latest.searchParams.delete('hubBotExecution');
+                      latest.searchParams.delete('hubBotRound');
+                    }
                   }
                   window.history.replaceState(window.history.state, '', latest.pathname + latest.search + latest.hash);
                   ownerLinkError = null;
                   for (var listener of ownerLinkListeners) listener();
                 } catch (error) {
-                  if (!currentLink()) return;
-                  ownerLinkError = topicIds.length ? t('feishuTopicLinkUnavailable')
+                  if (!currentLink() || userIntervened) return;
+                  var invalidTopic = topicIds.length && linkStage === 'resolve'
+                    && (error?.remoteError?.code === 'feishu-topic-link/unavailable'
+                      || error?.code === 'feishu-topic-link/unavailable' || error?.message === t('feishuTopicLinkUnavailable'));
+                  ownerLinkError = invalidTopic ? t('feishuTopicLinkUnavailable')
                     : t('openSessionFailed') + ' · ' + (error?.message ?? String(error));
                   for (var listener of ownerLinkListeners) listener();
                   unsubscribePanel = selectHubPanelWhenReady(linkScope, currentLink);
+                } finally {
+                  if (pendingGeneration === generationId) stopWatchingInput();
                 }
               }
+              watchInput();
               var unsubscribe = generations.subscribe(() => void openLinkedSession());
               void openLinkedSession();
-              return () => { current = false; unsubscribe(); unsubscribePanel?.(); };
+              return () => { current = false; stopWatchingInput(); unsubscribe(); unsubscribePanel?.(); };
             }, 'hub-bot: native session link');
           });
         }

@@ -119,7 +119,7 @@ export function canTransition(from, to, { background, mechanism, reason } = {}) 
   if (reason === TOPIC_CONTINUATION) return mechanism === 'topic-analysis' && ['person/answer', 'external/ci'].includes(stage) && to === 'queued'
   if (reason === TOPIC_CI_WAIT) return mechanism === 'topic-analysis' && stage === 'working' && to === 'external/ci'
   if (reason === TOPIC_TAKEOVER) return mechanism === 'topic-analysis'
-    && ['idle', 'queued', 'working', 'person/answer', 'external/ci', 'blocked'].includes(stage) && to === 'queued'
+    && ['idle', 'queued', 'working', 'person/confirm', 'person/answer', 'external/ci', 'blocked'].includes(stage) && to === 'queued'
   return (TRANSITIONS[stage] ?? []).includes(to)
 }
 
@@ -130,6 +130,10 @@ export function isCrossRepoTask(ticket) {
 
 export function crossRepoSummaryKey(parent) {
   return 'cross-repo-summary-' + parent.id + '-' + parent.resultVersion
+}
+
+export function divisionVerdictKey(id, round, decision) {
+  return 'division-verdict-' + id + '-' + round + '-' + decision
 }
 
 /** A parent lists only its own current division facts. Directory and request keys stay in storage. */
@@ -323,7 +327,7 @@ export class TaskBoard {
   }
 
   /** Archive the accepted result before opening a new round on the same topic case. */
-  reopenTopicAnalysis(ticketId, { requestId, assignment, originalAssignment }) {
+  reopenTopicAnalysis(ticketId, { requestId, assignment, originalAssignment, checkout }) {
     const ticket = this.#mustGet(ticketId)
     if (!ticket.report?.summary || !ticket.report.evidence) {
       throw new TaskError('topic-analysis-unresolved', 'Only a topic case closed with evidence can continue.')
@@ -332,9 +336,11 @@ export class TaskBoard {
     const closed = { round, assignment: ticket.assignment ?? originalAssignment, requestId: ticket.requestId,
       ...(ticket.resultVersion && { resultVersion: ticket.resultVersion }),
       ...(ticket.topicWait && { topicWait: ticket.topicWait }), ...(ticket.topicHandoff && { topicHandoff: ticket.topicHandoff }),
+      ...(ticket.topicExecutionResult && { topicExecutionResult: ticket.topicExecutionResult }),
       report: ticket.report, closedAt: ticket.transitions?.findLast(transition => transition.to === 'done')?.at ?? ticket.updatedAt }
-    const { resultVersion, ...reopened } = this.#transition(ticketId, 'idle', 'user', TOPIC_REOPEN)
+    const { resultVersion, topicCheckout, topicExecutionResult, ...reopened } = this.#transition(ticketId, 'idle', 'user', TOPIC_REOPEN)
     return this.#updateTicket({ ...reopened, round: round + 1, requestId, assignment,
+      ...(checkout && { topicCheckout: checkout }),
       roundHistory: [...(ticket.roundHistory ?? []), closed], report: null, topicWait: null, topicHandoff: null,
       lastDelivery: { state: 'queued', at: reopened.updatedAt } })
   }
@@ -539,7 +545,7 @@ export class TaskBoard {
   /**
    * Restart recovery (spec: 重启恢复）: tasks that were actively executing (working/idle/queued) have their
    * running assignments ended with "host restarted" and carry recoveryPending so the next injection repeats
-   * the recovery note (先检查目录与 git 状态，再重复任何对外动作）. Waiting stages stay as they are.
+   * the recovery note (先核对原动作回执，已受理或状态不明的动作不要重复执行). Waiting stages stay as they are.
    */
   markRestart() {
     const rows = this.store.db.prepare('SELECT value FROM ticket').all()
@@ -582,6 +588,7 @@ export function stageDetail(ticket) {
     : ticket.stage === 'failed' ? ticket.failed?.reason
     : ticket.stage === 'person/answer' ? ticket.question?.text
     : ticket.stage === 'person/confirm' ? ticket.pendingConfirm?.text
+    : ticket.stage === 'working' && ticket.topicWait?.kind === 'execution' ? '等待原生执行会话 ' + ticket.topicWait.sessionId
     : ticket.stage === 'external/ci' ? ticket.topicWait.repository + ' · CI ' + ticket.topicWait.runId
     : undefined
 }

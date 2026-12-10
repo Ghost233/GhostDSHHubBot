@@ -70,6 +70,7 @@ function readReportRecordIndex(store, ownerId) {
 export function projectFeishuReportDelivery(row) {
   const { id, operationId, deliveryStatus, divisionId, round, decision, verdictVersion, resultVersion, receipt, sentAt } = row
   return { id, operationId, deliveryStatus, ...(resultVersion ? { resultVersion } : { divisionId, round, decision, verdictVersion }),
+    ...(row.awaitingSummary && { awaitingSummary: true }),
     receipt: receipt ?? null, sentAt: sentAt ?? null }
 }
 
@@ -103,7 +104,8 @@ export function readOwnerFactDetail({ store, ownerId, kind, id }) {
     ticketId: report.ticketId ?? null, triggerId: report.triggerId ?? null, at: report.createdAt, summaries,
     ...(report.kind === 'division-report-ignored' && { audit: { round: report.round, reason: report.reason, sourceSessionId: report.sourceSessionId } }),
     ...(report.kind === 'division-ready' && { round: report.round, report: report.report, sourceSessionId: report.sourceSessionId }),
-    ...(report.kind === 'division-verdict' && { verdict: report.verdict }),
+    ...(report.kind === 'division-verdict' && { verdict: report.verdict,
+      ...(report.feishuSummaryAddition && { feishuSummaryAddition: report.feishuSummaryAddition }) }),
     ...(report.kind === 'cross-repo-summary' && { resultVersion: report.resultVersion, sessionId: report.sessionId,
       ...(report.state === 'queued' && report.admissionState && { admissionState: report.admissionState }) }),
     ...(report.kind === 'feishu-round-report' && projectFeishuReportDelivery(report)),

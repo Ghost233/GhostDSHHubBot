@@ -1,7 +1,7 @@
 /** GitHubSource integration tests use fake GitHub and session ports with the real Router and Store. */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/store.js'
@@ -30,7 +30,9 @@ function fakeGh(script) {
     const query = new URLSearchParams(args[1].split('?')[1])
     const key = posting ? 'POST ' + endpoint : endpoint.endsWith('/issues') && query.get('sort') === 'updated'
       ? endpoint + '?sort=updated' : endpoint
+    const pull = /^repos\/(.+)\/pulls\/([1-9]\d*)$/.exec(endpoint)
     const defaultRead = endpoint === 'user' ? { login: 'Ghost233' }
+      : pull ? { number: Number(pull[2]), head: { sha: 'a'.repeat(40) }, base: { repo: { full_name: pull[1] } } }
       : endpoint.endsWith('/actions/runs') ? { total_count: 0, workflow_runs: [] }
         : query.has('page') ? [] : { state: 'open' }
     const response = script[key] ?? (posting ? { id: 9001 } : defaultRead)
@@ -47,7 +49,7 @@ function issue({ number = 42, title = '修一下登录重试', body = '正文', 
     user: { login },
     labels: labels.map(name => ({ name })),
     html_url: 'https://github.com/' + REPO + '/issues/' + number,
-    created_at: '2026-11-15T01:00:00Z',
+    created_at: '2026-11-14T23:00:00Z',
   }
   if (pr) item.pull_request = { url: 'x' }
   return item
@@ -79,14 +81,14 @@ function ciPage(runs, args) {
 
 /** registry+router+source with fake sessions and a scripted fake gh. 监听清单跟随注册表（repo owners 的
  *  origin——fake git 按 cwd 返回 remote URL）；repo owner 已在下方注册，config 不再有 repos 列表。 */
-function fixture({ allowlist = ['Ghost233'], script = {}, repos = [REPO_CFG], routerConfig, guarded = false } = {}) {
+function fixture({ allowlist = ['Ghost233'], script = {}, repos = [REPO_CFG], routerConfig, guarded = false, bindGitHub = guarded } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hub-bot-gh-'))
   const store = new Store(dir)
   const registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
   registry.ensureChief({ cwd: '/Volumes/home', workspace: 'Ghost233HomeRepo' })
   const configured = repos.map(r => guarded
     ? registry.configureWorkspace({ workspaceId: 'fixture-' + r.workspace, workspace: r.workspace, cwd: r.cwd,
-      repositories: [{ name: r.workspace, cwd: r.cwd }] })
+      repositories: [{ name: r.workspace, cwd: r.cwd, ...(bindGitHub && { githubRepo: r.repo }) }] })
     : registry.create({ kind: 'repo', workspace: r.workspace, cwd: r.cwd }))
   let nowMs = Date.parse('2026-11-15T00:00:00.000Z')
   const calls = { create: [], prompt: [], cancel: [] }
@@ -164,6 +166,631 @@ test('read-only precheck records a baseline and reports new issues, PRs and CI c
   } finally { f.cleanup() }
 })
 
+test('a stalled origin lookup cannot stop another repository precheck', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other],
+    script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), otherCommitted = Promise.withResolvers()
+  const git = f.source.git, save = f.store.set.bind(f.store)
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  f.store.set = (key, value) => {
+    const result = save(key, value)
+    if (key === 'github:precheck:' + other.repo.toLowerCase()) otherCommitted.resolve()
+    return result
+  }
+  let pending, timer
+  try {
+    pending = f.source.precheckAll()
+    await entered.promise
+    const otherFinished = await Promise.race([
+      otherCommitted.promise.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 500) }),
+    ])
+    if (!otherFinished) {
+      const owner = f.registry.list().find(item => item.workspace === other.workspace)
+      const direct = await f.source.precheckRepo({ ...other, ownerId: owner.id, repoName: other.workspace })
+      assert.equal(direct.baseline, true, 'B itself and its database must still work while A is blocked')
+    }
+    assert.equal(otherFinished, true, 'B must save its baseline while A origin lookup is still blocked')
+    assert.equal(f.store.get('github:precheck:' + REPO.toLowerCase()), undefined)
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('a targeted precheck does not wait for an unrelated origin lookup', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other],
+    script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const git = f.source.git
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  let discovery, targeted, timer
+  try {
+    discovery = f.source.watchedRepos()
+    await entered.promise
+    targeted = f.source.precheckAll({ repo: other.repo })
+    const result = await Promise.race([targeted, new Promise(resolve => { timer = setTimeout(() => resolve(null), 500) })])
+    assert.equal(result?.reports?.[0]?.repo, other.repo, 'B target must be independently available')
+    assert.equal(result.reports[0].baseline, true)
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await Promise.allSettled([discovery, targeted].filter(Boolean))
+    f.cleanup()
+  }
+})
+
+test('a targeted intake does not wait for an unrelated origin lookup', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other] })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), git = f.source.git
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  let discovery, targeted, timer
+  try {
+    discovery = f.source.watchedRepos()
+    await entered.promise
+    targeted = f.source.pollWatchedRepo(other.repo)
+    const result = await Promise.race([targeted, new Promise(resolve => { timer = setTimeout(() => resolve(null), 500) })])
+    assert.equal(result?.initialized, true, 'B intake must initialize independently')
+    assert.equal(f.source.watermarks.repos[other.repo]?.initialized, true)
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await Promise.allSettled([discovery, targeted].filter(Boolean))
+    f.cleanup()
+  }
+})
+
+test('verifying a result object does not wait for an unrelated origin lookup', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const url = 'https://github.com/' + other.repo + '/issues/42'
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other],
+    script: { ['repos/' + other.repo + '/issues/42']: { id: 420, number: 42, html_url: url } } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), git = f.source.git
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  let discovery, verified, timer
+  try {
+    discovery = f.source.watchedRepos()
+    await entered.promise
+    const owner = f.registry.list().find(item => item.workspace === other.workspace)
+    verified = f.source.verifyResultObject(owner.id, { repo: other.repo, itemKind: 'issue', issueNumber: 42, url })
+    const result = await Promise.race([verified, new Promise(resolve => { timer = setTimeout(() => resolve(null), 500) })])
+    assert.equal(result?.objectId, 420, 'B object verification must be independent')
+    assert.deepEqual(result.workspaceBinding, { name: other.workspace, cwd: other.cwd })
+    assert.deepEqual(f.posts, [])
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await Promise.allSettled([discovery, verified].filter(Boolean))
+    f.cleanup()
+  }
+})
+
+test('status exposes a resolved repository while another origin lookup is stalled', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other],
+    script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), otherCommitted = Promise.withResolvers()
+  const git = f.source.git, save = f.store.set.bind(f.store)
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  f.store.set = (key, value) => {
+    const result = save(key, value)
+    if (key === 'github:precheck:' + other.repo.toLowerCase()) otherCommitted.resolve()
+    return result
+  }
+  let pending, status, timer
+  try {
+    pending = f.source.precheckAll()
+    await entered.promise
+    await otherCommitted.promise
+    status = f.source.status({ precheckOnly: true })
+    const result = await Promise.race([status, new Promise(resolve => { timer = setTimeout(() => resolve(null), 500) })])
+    assert.equal(result?.repos?.[other.repo]?.initialized, true, 'B status must be visible without waiting for A')
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await Promise.allSettled([pending, status].filter(Boolean))
+    f.cleanup()
+  }
+})
+
+test('the first status read can return a resolved repository while another origin is stalled', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other] })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), git = f.source.git
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  let pending, timer
+  try {
+    pending = f.source.status({ precheckOnly: true })
+    await entered.promise
+    const result = await Promise.race([pending, new Promise(resolve => { timer = setTimeout(() => resolve(null), 500) })])
+    assert.ok(result?.followed.some(item => item.repo === other.repo), 'B status must not wait for A')
+    assert.match(result.resolveErrors['repo:' + REPO_CFG.cwd], /核实/)
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('a concurrent status discovery does not suppress a valid repository start', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other] })
+  const firstOther = Promise.withResolvers(), secondOther = Promise.withResolvers(), releaseA = Promise.withResolvers()
+  const releaseFirstOther = Promise.withResolvers(), started = Promise.withResolvers(), git = f.source.git
+  let otherReads = 0
+  f.source.git = async args => {
+    const cwd = args[args.indexOf('-C') + 1]
+    if (cwd === REPO_CFG.cwd) await releaseA.promise
+    if (cwd === other.cwd && ++otherReads === 1) { firstOther.resolve(); await releaseFirstOther.promise }
+    else if (cwd === other.cwd) secondOther.resolve()
+    return await git(args)
+  }
+  let discovery, status, timer
+  try {
+    discovery = f.source.watchedRepos(item => { if (item.repo === other.repo) started.resolve() })
+    await firstOther.promise
+    status = f.source.status()
+    await secondOther.promise
+    releaseFirstOther.resolve()
+    const otherStarted = await Promise.race([
+      started.promise.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 500) }),
+    ])
+    assert.equal(otherStarted, true, 'B must start even when status starts a newer discovery')
+  } finally {
+    clearTimeout(timer)
+    releaseFirstOther.resolve()
+    releaseA.resolve()
+    await Promise.allSettled([discovery, status].filter(Boolean))
+    f.cleanup()
+  }
+})
+
+test('an older full discovery cannot restore an origin rejected by a newer targeted check', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other],
+    script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), otherCommitted = Promise.withResolvers()
+  const git = f.source.git, save = f.store.set.bind(f.store)
+  let changed = false
+  f.source.git = async args => {
+    const cwd = args[args.indexOf('-C') + 1]
+    if (cwd === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    if (cwd === other.cwd && changed) return 'https://github.com/outsider/Changed.git'
+    return await git(args)
+  }
+  f.store.set = (key, value) => {
+    const result = save(key, value)
+    if (key === 'github:precheck:' + other.repo.toLowerCase()) otherCommitted.resolve()
+    return result
+  }
+  let pending
+  try {
+    pending = f.source.precheckAll()
+    await entered.promise
+    await otherCommitted.promise
+    changed = true
+    assert.match((await f.source.precheckAll({ repo: other.repo })).error, /Unknown watched repository/)
+    let status = await f.source.status({ precheckOnly: true })
+    assert.ok(!status.followed.some(item => item.repo === other.repo))
+    assert.match(status.resolveErrors['repo:' + other.cwd], /origin|变更/i)
+    release.resolve()
+    await pending
+    status = await f.source.status({ precheckOnly: true })
+    assert.ok(!status.followed.some(item => item.repo === other.repo))
+    assert.ok(status.followed.some(item => item.repo === REPO), 'A may still finish independently')
+    assert.match(status.resolveErrors['repo:' + other.cwd], /origin|变更/i)
+  } finally {
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('a stalled origin lookup cannot stop another repository intake', { timeout: 5000 }, async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const reached = Promise.withResolvers()
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, other], script: {
+    ['repos/' + other.repo + '/issues']: () => { reached.resolve(); return [] },
+  } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), git = f.source.git
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  let pending, timer
+  try {
+    pending = f.source.pollAll()
+    await entered.promise
+    const otherStarted = await Promise.race([
+      reached.promise.then(() => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), 500) }),
+    ])
+    assert.equal(otherStarted, true, 'B intake must start while A origin lookup is still blocked')
+    assert.ok(f.source.watermarks.repos[other.repo]?.intakeStartedAt)
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('a duplicate declared GitHub binding is never started while the other origin is unresolved', { timeout: 5000 }, async () => {
+  const duplicate = { repo: REPO, workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const otherResolved = Promise.withResolvers(), release = Promise.withResolvers()
+  const f = fixture({ guarded: true, repos: [{ ...REPO_CFG }, duplicate],
+    script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  const git = f.source.git
+  f.source.git = async args => {
+    const cwd = args[args.indexOf('-C') + 1]
+    if (cwd === REPO_CFG.cwd) await release.promise
+    const origin = await git(args)
+    if (cwd === duplicate.cwd) otherResolved.resolve()
+    return origin
+  }
+  let pending
+  try {
+    pending = f.source.precheckAll()
+    await otherResolved.promise
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(f.reads.length, 0, 'an unresolved duplicate must not start a GitHub read')
+    assert.equal(f.store.get('github:precheck:' + REPO.toLowerCase()), undefined)
+    release.resolve()
+    assert.deepEqual((await pending).reports, [])
+    const errors = (await f.source.status()).resolveErrors
+    assert.match(errors['repo:' + REPO_CFG.cwd], /ambiguous/i)
+    assert.match(errors['repo:' + duplicate.cwd], /ambiguous/i)
+    const original = f.registry.get(f.repoCfg.ownerId)
+    f.registry.configureWorkspace({ workspaceId: original.workspaceId, workspace: original.workspace,
+      cwd: original.cwd, repositories: [] })
+    const resumed = await f.source.precheckAll({ repo: REPO })
+    assert.equal(resumed.reports[0].ownerId, f.registry.list().find(row => row.workspace === duplicate.workspace).id)
+    assert.equal(resumed.reports[0].baseline, true)
+    assert.deepEqual(f.posts, [])
+  } finally {
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('a duplicate binding added during precheck cannot advance its baseline', { timeout: 5000 }, async () => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const f = fixture({ guarded: true, script: {
+    'search/issues': { total_count: 0, incomplete_results: false },
+    ['repos/' + REPO + '/actions/runs']: async () => {
+      entered.resolve()
+      await release.promise
+      return { total_count: 0, workflow_runs: [] }
+    },
+  } })
+  let pending
+  try {
+    pending = f.source.precheckAll({ repo: REPO })
+    await entered.promise
+    f.registry.configureWorkspace({ workspaceId: 'other-workspace', workspace: 'Other', cwd: '/Volumes/home/Other',
+      repositories: [{ name: 'Other', cwd: '/Volumes/home/Other', githubRepo: REPO }] })
+    release.resolve()
+    assert.deepEqual((await pending).reports, [])
+    assert.equal(f.store.get('github:precheck:' + REPO.toLowerCase()), undefined)
+    assert.deepEqual(f.posts, [])
+  } finally {
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('a duplicate binding added during intake cannot create work or advance the watermark', { timeout: 5000 }, async () => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let hold = false
+  const f = fixture({ guarded: true, script: {
+    ['repos/' + REPO + '/issues']: async () => {
+      if (!hold) return []
+      entered.resolve()
+      await release.promise
+      return [{ ...issue(), created_at: f.source.now(), updated_at: f.source.now() }]
+    },
+  } })
+  let pending
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    const before = readFileSync(watermarkPath(f.store.stateDir), 'utf8')
+    f.setNow('2026-11-15T00:01:00.000Z')
+    hold = true
+    pending = f.source.pollWatchedRepo(REPO)
+    await entered.promise
+    f.registry.configureWorkspace({ workspaceId: 'other-workspace', workspace: 'Other', cwd: '/Volumes/home/Other',
+      repositories: [{ name: 'Other', cwd: '/Volumes/home/Other', githubRepo: REPO }] })
+    release.resolve()
+    await pending
+    assert.equal(readFileSync(watermarkPath(f.store.stateDir), 'utf8'), before)
+    assert.deepEqual(f.tickets(), [])
+    assert.deepEqual(f.posts, [])
+  } finally {
+    release.resolve()
+    await pending?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('an older origin discovery cannot overwrite a newer repository status', { timeout: 5000 }, async () => {
+  const repos = [{ ...REPO_CFG }]
+  const f = fixture({ guarded: true, repos })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), git = f.source.git
+  f.source.git = async args => {
+    if (args[args.indexOf('-C') + 1] === REPO_CFG.cwd) { entered.resolve(); await release.promise }
+    return await git(args)
+  }
+  let old
+  try {
+    old = f.source.watchedRepos()
+    await entered.promise
+    const original = f.registry.get(f.repoCfg.ownerId)
+    f.registry.configureWorkspace({ workspaceId: original.workspaceId, workspace: original.workspace,
+      cwd: original.cwd, repositories: [] })
+    const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+    repos.push(other)
+    f.registry.configureWorkspace({ workspaceId: 'other-workspace', workspace: other.workspace, cwd: other.cwd,
+      repositories: [{ name: other.workspace, cwd: other.cwd, githubRepo: other.repo }] })
+    assert.deepEqual((await f.source.watchedRepos()).map(item => item.repo), [other.repo])
+    release.resolve()
+    await old
+    assert.deepEqual((await f.source.status()).followed.map(item => item.repo), [other.repo])
+  } finally {
+    release.resolve()
+    await old?.catch(() => {})
+    f.cleanup()
+  }
+})
+
+test('read-only repository trends include manually linked local work once per repository across restart', async () => {
+  const repos = [{ ...REPO_CFG }]
+  const f = fixture({ guarded: true, repos, script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  let reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'fixture-native-l2')
+    const other = { repo: 'Ghost233/Other', workspace: owner.workspace, cwd: '/Volumes/home/Other', enabled: true }
+    repos.push(other)
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: [...owner.repositories, { name: 'Other', cwd: other.cwd, githubRepo: other.repo }] })
+    const at = f.source.now(), ticketId = 'local-linked-trend', triggerId = 'local-linked-input'
+    f.store.db.prepare('INSERT INTO trigger (id, value, at) VALUES (?, ?, ?)').run(triggerId, JSON.stringify({
+      id: triggerId, kind: 'local-analysis', ownerId: owner.id, source: { kind: 'dsh', sessionId: owner.sessionId }, at,
+    }), at)
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, triggerId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    const issueA = 'https://github.com/ghost233/dsh-workflow/issues/42'
+    const prA = 'https://github.com/Ghost233/DSH-Workflow/pull/43'
+    const issueB = 'https://github.com/Ghost233/Other/issues/42'
+    f.script['repos/' + REPO + '/issues/42'] = { id: 420, number: 42, html_url: issueA }
+    f.script['repos/' + REPO + '/issues/43'] = { id: 430, number: 43, html_url: prA, pull_request: {} }
+    f.script['repos/' + other.repo + '/issues/42'] = { id: 421, number: 42, html_url: issueB }
+    f.router.github = f.source
+    await f.router.bindGitHubResult({ ticketId, targets: [issueA, prA, issueB], primary: issueA })
+
+    const first = Object.fromEntries((await f.source.precheckAll()).reports.map(row => [row.repo, row]))
+    assert.equal(first[REPO].error, undefined)
+    assert.equal(first[other.repo].error, undefined)
+    assert.deepEqual(first[REPO].tasks, { working: 1 }, 'two targets in one repository count one task')
+    assert.deepEqual(first[other.repo].tasks, { working: 1 }, 'a linked task belongs to both registered repositories')
+    f.router.tasks.report({ ticketId, summary: 'Verified result', evidence: 'fixture evidence' })
+    reopened = f.reopen()
+    const next = Object.fromEntries((await reopened.source.precheckAll()).reports.map(row => [row.repo, row]))
+    for (const repo of [REPO, other.repo]) {
+      assert.deepEqual(next[repo].tasks, { 'person/review': 1 })
+      assert.deepEqual(next[repo].change.tasks, { working: -1, 'person/review': 1 })
+    }
+    const moved = { ...other, cwd: '/Volumes/home/OtherMoved' }
+    repos[1] = moved
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: [...owner.repositories, { name: 'Other', cwd: moved.cwd, githubRepo: moved.repo }] })
+    const changed = Object.fromEntries((await reopened.source.precheckAll()).reports.map(row => [row.repo, row]))
+    assert.deepEqual(changed[REPO].tasks, { 'person/review': 1 })
+    assert.deepEqual(changed[other.repo].tasks, {}, 'a changed checkout must not inherit the old target binding')
+    assert.deepEqual(changed[other.repo].change.tasks, { 'person/review': -1 })
+    assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('read-only repository trends do not migrate an original GitHub task to a different checkout', async () => {
+  const repos = [{ ...REPO_CFG }]
+  const f = fixture({ guarded: true, repos, script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'fixture-native-l2')
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    const original = await f.source.handleIssueEvent({ ...issue(), id: 4200 }, f.repoCfg)
+    assert.ok(original.ticketId)
+    const triggerId = f.router.getTicket(original.ticketId).triggerId
+    const saved = f.triggers().find(row => row.id === triggerId)
+    const withLowercaseRepo = { ...saved, source: { ...saved.source, repo: REPO.toLowerCase() } }
+    f.store.db.prepare('UPDATE trigger SET value = ? WHERE id = ?').run(JSON.stringify(withLowercaseRepo), triggerId)
+    const first = (await f.source.precheckAll({ repo: REPO })).reports[0]
+    assert.equal(first.error, undefined)
+    assert.deepEqual(first.tasks, { 'person/confirm': 1 })
+
+    const moved = { ...repos[0], cwd: '/Volumes/home/DSH-Workflow-Moved' }
+    repos[0] = moved
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: [{ name: owner.repositories[0].name, cwd: moved.cwd, githubRepo: REPO }] })
+    const next = (await f.source.precheckAll({ repo: REPO })).reports[0]
+    assert.equal(next.error, undefined)
+    assert.deepEqual(next.tasks, {}, 'the old GitHub source must not be attributed to the new checkout')
+    assert.deepEqual(next.change.tasks, { 'person/confirm': -1 })
+    assert.equal(f.router.getTicket(original.ticketId).stage, 'person/confirm')
+
+    const legacySource = { ...withLowercaseRepo.source }
+    delete legacySource.workspaceBinding
+    f.store.db.prepare('UPDATE trigger SET value = ? WHERE id = ?').run(JSON.stringify({ ...saved, source: legacySource }), triggerId)
+    repos[0] = { ...REPO_CFG }
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: owner.repositories })
+    const legacy = (await f.source.precheckAll({ repo: REPO })).reports[0]
+    assert.deepEqual(legacy.tasks, {}, 'a legacy source without a checkout binding must not be attributed by repo name alone')
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('a changed checkout origin cannot advance a read-only repository baseline', async () => {
+  let items = [issue({ number: 40 })], changeOrigin = false
+  const f = fixture({ guarded: true, script: {
+    ['repos/' + REPO + '/issues']: args => {
+      const limit = Number(new URLSearchParams(args[1].split('?')[1]).get('per_page'))
+      return [...items].sort((a, b) => b.number - a.number).slice(0, limit)
+    },
+    'search/issues': { total_count: 1, incomplete_results: false },
+    ['repos/' + REPO + '/actions/runs']: () => {
+      if (changeOrigin) f.source.git = async () => 'https://github.com/Ghost233/Changed.git\n'
+      return { total_count: 0, workflow_runs: [] }
+    },
+  } })
+  try {
+    const originalGit = f.source.git
+    await f.source.precheckAll({ repo: REPO })
+    const before = f.store.get('github:precheck:' + REPO.toLowerCase())
+    items.push(issue({ number: 41 }))
+    changeOrigin = true
+    const failed = (await f.source.precheckAll({ repo: REPO })).reports[0]
+    assert.deepEqual(f.store.get('github:precheck:' + REPO.toLowerCase()), before)
+    assert.match(failed.error, /origin|变更/i)
+    changeOrigin = false
+    f.source.git = originalGit
+    const retried = (await f.source.precheckAll({ repo: REPO })).reports[0]
+    assert.deepEqual(retried.newItems.map(item => item.number), [41])
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('a stale resolved repository cannot start a precheck after its origin changes', async () => {
+  const f = fixture({ guarded: true })
+  try {
+    const [binding] = await f.source.watchedRepos()
+    f.source.git = async () => 'https://github.com/outsider/Changed.git'
+    const result = await f.source.precheckRepo(binding)
+    assert.match(result.error, /origin|变更/i)
+    assert.deepEqual(f.reads, [])
+    assert.equal(f.store.get('github:precheck:' + REPO.toLowerCase()), undefined)
+  } finally { f.cleanup() }
+})
+
+test('rebinding while the final origin check is in flight leaves the old baseline intact', { timeout: 5000 }, async () => {
+  let items = [issue({ number: 40 })]
+  const repos = [{ ...REPO_CFG }]
+  const f = fixture({ guarded: true, repos, script: {
+    ['repos/' + REPO + '/issues']: args => {
+      const limit = Number(new URLSearchParams(args[1].split('?')[1]).get('per_page'))
+      return [...items].sort((a, b) => b.number - a.number).slice(0, limit)
+    },
+    'search/issues': { total_count: 1, incomplete_results: false },
+  } })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let pending
+  try {
+    const owner = f.registry.get(f.repoCfg.ownerId)
+    await f.source.precheckAll({ repo: REPO })
+    const before = f.store.get('github:precheck:' + REPO.toLowerCase())
+    items.push(issue({ number: 41 }))
+    const git = f.source.git
+    let reads = 0
+    f.source.git = async args => {
+      if (++reads === 3) { entered.resolve(); await release.promise }
+      return await git(args)
+    }
+    pending = f.source.precheckAll({ repo: REPO })
+    await entered.promise
+    const moved = { ...repos[0], cwd: '/Volumes/home/DSH-Workflow-Moved' }
+    repos[0] = moved
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: [{ name: owner.repositories[0].name, cwd: moved.cwd, githubRepo: REPO }] })
+    release.resolve()
+    assert.deepEqual((await pending).reports, [])
+    assert.deepEqual(f.store.get('github:precheck:' + REPO.toLowerCase()), before)
+    assert.deepEqual(f.posts, [])
+  } finally { release.resolve(); await pending?.catch(() => {}); f.cleanup() }
+})
+
+test('read-only repository trends use each cross-repository division stage', async () => {
+  const checkouts = mkdtempSync(join(tmpdir(), 'hub-bot-trend-checkouts-'))
+  const aPath = join(checkouts, 'A'), bPath = join(checkouts, 'B')
+  mkdirSync(aPath); mkdirSync(bPath)
+  const repos = [{ ...REPO_CFG, cwd: aPath }]
+  const f = fixture({ guarded: true, repos, script: { 'search/issues': { total_count: 0, incomplete_results: false } } })
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'fixture-native-l2')
+    const other = { repo: 'Ghost233/Other', workspace: owner.workspace, cwd: bPath, enabled: true }
+    repos.push(other)
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: [...owner.repositories, { name: 'Other', cwd: other.cwd, githubRepo: other.repo }] })
+    const at = f.source.now(), triggerId = 'cross-trend-input', parentId = 'cross-trend-parent'
+    f.store.db.prepare('INSERT INTO trigger (id, value, at) VALUES (?, ?, ?)').run(triggerId, JSON.stringify({
+      id: triggerId, kind: 'cross-repo', ownerId: owner.id, source: { kind: 'dsh', sessionId: owner.sessionId }, at,
+    }), at)
+    const shared = { owner: owner.id, triggerId, targetSession: owner.sessionId, createdAt: at, updatedAt: at }
+    const rows = [
+      { ...shared, id: parentId, mechanism: 'cross-repo', stage: 'working', divisionIds: ['trend-division-a', 'trend-division-b'],
+        githubResult: { targets: [{ repo: REPO, itemKind: 'issue', issueNumber: 42, objectId: 420,
+          workspaceBinding: { name: owner.repositories[0].name, cwd: aPath } }] } },
+      { ...shared, id: 'trend-division-a', mechanism: 'workspace-division', parentTicketId: parentId, repository: REPO,
+        repoName: owner.repositories[0].name, registeredCwd: owner.repositories[0].cwd, cwd: realpathSync(aPath), stage: 'working', round: 1 },
+      { ...shared, id: 'trend-division-b', mechanism: 'workspace-division', parentTicketId: parentId, repository: other.repo,
+        repoName: 'Other', registeredCwd: other.cwd, cwd: realpathSync(bPath), stage: 'done', round: 1 },
+    ]
+    const insert = f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)')
+    for (const row of rows) insert.run(row.id, JSON.stringify(row))
+
+    const first = Object.fromEntries((await f.source.precheckAll()).reports.map(row => [row.repo, row]))
+    assert.equal(first[REPO].error, undefined)
+    assert.equal(first[other.repo].error, undefined)
+    assert.deepEqual(first[REPO].tasks, { working: 1 })
+    assert.deepEqual(first[other.repo].tasks, { done: 1 })
+    f.router.tasks.report({ ticketId: 'trend-division-a', summary: 'A ready', evidence: 'fixture evidence' })
+    const next = Object.fromEntries((await f.source.precheckAll()).reports.map(row => [row.repo, row]))
+    assert.deepEqual(next[REPO].tasks, { 'person/review': 1 })
+    assert.deepEqual(next[REPO].change.tasks, { working: -1, 'person/review': 1 })
+    assert.deepEqual(next[other.repo].tasks, { done: 1 })
+    assert.deepEqual(next[other.repo].change.tasks, { done: 0 })
+    const movedPath = join(checkouts, 'BMoved')
+    mkdirSync(movedPath)
+    repos[1] = { ...other, cwd: movedPath }
+    f.registry.configureWorkspace({ workspaceId: owner.workspaceId, workspace: owner.workspace, cwd: owner.cwd,
+      repositories: [...owner.repositories, { name: 'Other', cwd: movedPath, githubRepo: other.repo }] })
+    const changed = Object.fromEntries((await f.source.precheckAll()).reports.map(row => [row.repo, row]))
+    assert.deepEqual(changed[REPO].tasks, { 'person/review': 1 })
+    assert.deepEqual(changed[other.repo].tasks, {}, 'a division from the old checkout must not follow a new binding')
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup(); rmSync(checkouts, { recursive: true, force: true }) }
+})
+
 test('guarded CI keeps typed original PR evidence, audits previous attempts and ignores branch or title matches', async () => {
   const runs = 'repos/' + REPO + '/actions/runs'
   const f = fixture({ guarded: true })
@@ -204,6 +831,293 @@ test('guarded CI keeps typed original PR evidence, audits previous attempts and 
   } finally { reopened?.store.close(); f.cleanup() }
 })
 
+test('verified CI wakes a manually linked native PR as platform evidence without a GitHub login for the DSH user', async () => {
+  const f = fixture({ guarded: true, routerConfig: { github: { enabled: true, intakeEnabled: true, loginAllowlist: ['Ghost233'] } } })
+  try {
+    const date = f.source.now()
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'fixture-native-l2')
+    const id = 'fixture-native-pr-linked-for-ci', url = 'https://github.com/' + REPO + '/pull/42'
+    const endpoint = 'repos/' + REPO
+    f.script[endpoint + '/issues/42'] = { id: 700, number: 42, html_url: url, pull_request: {} }
+    const ticket = { id, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at: date },
+      lastDelivery: { state: 'sent', at: date }, createdAt: date, updatedAt: date }
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(id, JSON.stringify(ticket))
+    f.router.github = f.source
+    await f.router.bindGitHubResult({ ticketId: id, targets: [url], primary: url })
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow(ciTime(1))
+    const run = ciRun({ updatedAt: ciTime(1), links: [[42, CI_SHA]] })
+    run.triggering_actor = { login: 'github-actions[bot]' }
+    f.script[endpoint + '/actions/runs'] = args => ciPage([run], args)
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.tick()
+    const observed = f.triggers().find(row => row.source?.event === 'ci-update')
+    assert.deepEqual([observed?.ticketId, observed?.policy?.allowed, observed?.author], [id, true, 'github-actions[bot]'])
+    assert.equal(f.calls.prompt.filter(row => row.requestId === 'hub-bot-workspace-update-' + observed.id).length, 1)
+    assert.equal(f.calls.prompt[0].sessionId, owner.sessionId)
+    assert.match(f.calls.prompt[0].text, /CI 运行 501 · 尝试 1/u)
+    assert.deepEqual(f.router.getTicket(id).authorization, ticket.authorization)
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.tick()
+    assert.equal(f.calls.prompt.length, 1)
+    assert.equal(f.tickets().length, 1)
+    assert.deepEqual(f.posts, [])
+
+    const topicWait = { kind: 'ci', round: 1, runId: '501', headSha: CI_SHA, repository: REPO.toLowerCase(),
+      checkout: { repoName: f.repoCfg.repoName, registeredCwd: f.repoCfg.cwd } }
+    const completed = []
+    f.router.queryTasks = () => completed.length ? [] : [{ id, topicWait }]
+    f.router.receiveTopicCiResult = async value => completed.push(value)
+    f.setNow(ciTime(2))
+    const final = { ...run, status: 'completed', conclusion: 'success', updated_at: ciTime(2) }
+    f.script[endpoint + '/actions/runs'] = args => ciPage([final], args)
+    f.script[endpoint + '/actions/runs/501'] = final
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.tick()
+    assert.deepEqual(completed.map(item => item.ticketId), [id])
+    const finalEvidence = f.triggers().find(row => row.source?.ci?.conclusion === 'success')
+    assert.equal(finalEvidence.policy.reason, 'explicit-ci-wait')
+    assert.equal(finalEvidence.ticketId, id)
+    assert.equal(f.calls.prompt.length, 1, 'the exact completion uses only the wait continuation')
+  } finally { f.cleanup() }
+})
+
+test('a delayed CI result reaches its linked PR after a poll and restart', async () => {
+  const f = fixture({ guarded: true })
+  let reopened, visible = false
+  try {
+    const at = f.source.now(), owner = f.registry.bindSession(f.repoCfg.ownerId, 'linked-ci-owner')
+    const ticketId = 'linked-delayed-ci', url = 'https://github.com/' + REPO + '/pull/42'
+    const endpoint = 'repos/' + REPO
+    f.script[endpoint + '/issues/42'] = { id: 700, number: 42, html_url: url, pull_request: {} }
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    f.router.github = f.source
+    await f.router.bindGitHubResult({ ticketId, targets: [url], primary: url })
+    const run = ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:00:01Z', links: [[42, CI_SHA]] })
+    const pendingLegacyRun = ciRun({ id: 502, status: 'completed', conclusion: 'success',
+      updatedAt: '2026-11-14T23:59:50Z', links: [[42, CI_SHA]] })
+    const olderRun = ciRun({ id: 503, status: 'completed', conclusion: 'success',
+      updatedAt: '2026-11-14T23:59:30Z', links: [[42, CI_SHA]] })
+    f.script[endpoint + '/actions/runs'] = args => ciPage(visible ? [olderRun, pendingLegacyRun, run] : [], args)
+    await f.source.pollWatchedRepo(REPO)
+    const saved = JSON.parse(readFileSync(watermarkPath(f.store.stateDir), 'utf8'))
+    delete saved.repos[REPO].intakeStartedAt
+    saved.repos[REPO].ci.since = '2026-11-14T23:59:40Z'
+    writeFileSync(watermarkPath(f.store.stateDir), JSON.stringify(saved))
+    delete f.source.watermarks.repos[REPO].intakeStartedAt
+    f.source.watermarks.repos[REPO].ci.since = saved.repos[REPO].ci.since
+    f.setNow('2026-11-15T00:00:03Z')
+    await f.source.pollWatchedRepo(REPO)
+    f.store.close()
+    visible = true
+    f.setNow('2026-11-15T00:00:05Z')
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'ci-update')
+    assert.deepEqual(observed.map(row => [row.ticketId, row.source.ci.runId, row.source.ci.conclusion])
+      .sort((a, b) => a[1].localeCompare(b[1])), [[ticketId, '501', 'success'], [ticketId, '502', 'success']])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('periodic reconciliation recovers a previously unseen CI run beyond the short overlap', async () => {
+  const endpoint = 'repos/' + REPO
+  const url = 'https://github.com/' + REPO + '/pull/42'
+  const original = { ...issue({ pr: true }), id: 700, html_url: url, updated_at: '2026-11-14T23:00:00Z' }
+  const f = fixture({ guarded: true, script: { [endpoint + '/issues']: [original], [endpoint + '/issues/42']: original } })
+  let visible = false, reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'reconcile-ci-owner')
+    const ticketId = 'reconcile-ci-ticket', at = f.source.now()
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    f.router.github = f.source
+    const late = { ...ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:01:00Z', links: [[42, CI_SHA]] }),
+      created_at: '2026-11-15T00:00:01Z' }
+    f.script[endpoint + '/actions/runs'] = args => ciPage(visible ? [late] : [], args)
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [url], primary: url })
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    f.store.close()
+    visible = true
+    f.setNow('2026-11-15T01:01:00Z')
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'ci-update' && row.source.ci.runId === '501')
+    assert.deepEqual(observed.map(row => [row.ticketId, row.source.ci.conclusion]), [[ticketId, 'success']])
+    assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a previously pending CI completion outside the overlap returns once to its original PR after restart', async () => {
+  const runs = 'repos/' + REPO + '/actions/runs'
+  const f = fixture({ guarded: true })
+  let reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'pending-ci-original-session')
+    const ticketId = 'pending-ci-linked-pr', at = f.source.now()
+    const url = 'https://github.com/' + REPO + '/pull/42'
+    f.script['repos/' + REPO + '/issues/42'] = { id: 700, number: 42, html_url: url, pull_request: {} }
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at },
+      lastDelivery: { state: 'sent', at }, createdAt: at, updatedAt: at,
+    }))
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    const running = ciRun({ links: [[42, CI_SHA]] })
+    let listed = [running], detail = running
+    f.script[runs] = args => ciPage(listed, args)
+    f.script[runs + '/501'] = () => detail
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [url], primary: url })
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+
+    listed = []
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    detail = ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:01:00Z', links: [[42, CI_SHA]] })
+    f.store.close()
+    f.setNow('2026-11-15T00:20:00Z')
+    reopened = f.reopen()
+    reopened.router.github = reopened.source
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const observations = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'ci-update' && row.source.ci.runId === '501')
+    assert.deepEqual(observations.map(row => [row.ticketId, row.source.ci.status, row.source.ci.conclusion]),
+      [[ticketId, 'completed', 'success']])
+    assert.equal(observations[0].policy.allowed, true, JSON.stringify(observations[0].policy))
+    await reopened.router.tick()
+    await reopened.router.tick()
+    const delivered = reopened.store.db.prepare('SELECT value FROM outbox').all().map(row => JSON.parse(String(row.value)))
+      .find(row => row.triggerId === observations[0].id)
+    assert.equal(delivered?.state, 'sent', JSON.stringify(delivered))
+    const deliveries = f.calls.prompt.filter(row => row.requestId === 'hub-bot-workspace-update-' + observations[0].id)
+    assert.equal(deliveries.length, 1)
+    assert.equal(deliveries[0].sessionId, owner.sessionId)
+    assert.match(deliveries[0].text, /CI 运行 501/u)
+    assert.deepEqual(reopened.source.watermarks.repos[REPO].ci.pendingRuns, [])
+    assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a previously pending CI completion beyond the poll cutoff remains pending until its timestamp is eligible', async () => {
+  const runs = 'repos/' + REPO + '/actions/runs'
+  const f = fixture({ guarded: true })
+  try {
+    const running = ciRun()
+    let listed = [running], detail = running
+    f.script[runs] = args => ciPage(listed, args)
+    f.script[runs + '/501'] = () => detail
+    await f.source.pollWatchedRepo(REPO)
+    listed = []
+    f.setNow('2026-11-15T00:10:00Z')
+    detail = ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:11:00Z' })
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    assert.equal(f.triggers().filter(row => row.source?.event === 'ci-update').length, 0)
+    f.setNow('2026-11-15T00:12:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'ci-update').map(row => row.source.ci.conclusion), ['success'])
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, [])
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('an older CI completion cannot discard a newer pending run', async () => {
+  const runs = 'repos/' + REPO + '/actions/runs'
+  const f = fixture({ guarded: true })
+  try {
+    let listed = [ciRun()], detail
+    f.script[runs] = args => ciPage(listed, args)
+    f.script[runs + '/501'] = () => detail
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:01:00Z')
+    listed = [ciRun({ updatedAt: '2026-11-15T00:01:00Z' })]
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    listed = []
+    detail = ciRun({ status: 'completed', conclusion: 'failure', updatedAt: '2026-11-14T23:30:00Z' })
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    assert.equal(f.triggers().filter(row => row.source?.ci?.conclusion === 'failure').length, 0)
+    detail = ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:11:00Z' })
+    f.setNow('2026-11-15T00:12:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'ci-update').map(row => row.source.ci.conclusion), [null, 'success'])
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, [])
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('a pending CI run stays eligible when completed status has no recognized conclusion', async () => {
+  const runs = 'repos/' + REPO + '/actions/runs'
+  const f = fixture({ guarded: true })
+  try {
+    let listed = [ciRun()], detail
+    f.script[runs] = args => ciPage(listed, args)
+    f.script[runs + '/501'] = () => detail
+    await f.source.pollWatchedRepo(REPO)
+    listed = []
+    f.setNow('2026-11-15T00:10:00Z')
+    detail = ciRun({ status: 'completed', updatedAt: '2026-11-15T00:10:00Z' })
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    detail = ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:10:00Z' })
+    f.setNow('2026-11-15T00:20:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.triggers().filter(row => row.source?.ci?.conclusion === 'success').length, 1)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, [])
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('a previously pending CI run remains eligible after a temporary 404 and restart', async () => {
+  const runs = 'repos/' + REPO + '/actions/runs'
+  const f = fixture({ guarded: true })
+  let reopened
+  try {
+    let listed = [ciRun()], detail = Object.assign(new Error('run temporarily unavailable'), { status: 404 })
+    f.script[runs] = args => ciPage(listed, args)
+    f.script[runs + '/501'] = () => detail
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    listed = [ciRun({ id: 502, status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:10:00Z' })]
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.source.watermarks.repos[REPO].ci.pendingRuns, ['501'])
+    assert.match((await f.source.status()).repos[REPO].ciError, /404/)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'ci-update').map(row => row.source.ci.runId), ['502'])
+    f.store.close()
+    listed = []
+    detail = ciRun({ status: 'completed', conclusion: 'success', updatedAt: '2026-11-15T00:01:00Z' })
+    f.setNow('2026-11-15T00:20:00Z')
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'ci-update' && row.source.ci.runId === '501')
+    assert.deepEqual(observed.map(row => row.source.ci.conclusion), ['success'])
+    assert.deepEqual(reopened.source.watermarks.repos[REPO].ci.pendingRuns, [])
+    assert.equal((await reopened.source.status()).repos[REPO].ciError, undefined)
+    assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
 test('guarded CI polls each repository independently and preserves a failed page checkpoint through restart', async () => {
   const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other' }
   const f = fixture({ guarded: true, repos: [REPO_CFG, other] })
@@ -221,6 +1135,8 @@ test('guarded CI polls each repository independently and preserves a failed page
     await f.source.pollAll()
     assert.equal(checkpoint(REPO), before)
     assert.equal(checkpoint(other.repo), ciTime(1))
+    assert.equal(f.source.watermarks.repos[REPO].ci.reconciledAt, undefined)
+    assert.equal(f.source.watermarks.repos[other.repo].ci.reconciledAt, ciTime(1))
     assert.equal((await f.source.status()).repos[REPO].ciError, 'fixture Actions page failed')
     assert.deepEqual(f.triggers().map(row => row.source.repo), [other.repo])
 
@@ -228,9 +1144,41 @@ test('guarded CI polls each repository independently and preserves a failed page
     reopened = f.reopen()
     await reopened.source.pollAll()
     assert.equal(checkpoint(REPO), ciTime(1))
+    assert.equal(reopened.source.watermarks.repos[REPO].ci.reconciledAt, ciTime(1))
     const rows = f.triggers().map(row => [row.source.repo, row.source.ci.runId])
     assert.deepEqual(rows, [[other.repo, '501'], [REPO, '501']])
     assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('guarded CI keeps its checkpoint when a page boundary moves without changing the total', async () => {
+  const f = fixture({ guarded: true })
+  const endpoint = 'repos/' + REPO + '/actions/runs'
+  const checkpoint = () => JSON.parse(readFileSync(watermarkPath(f.store.stateDir), 'utf8')).repos[REPO].ci.since
+  let reopened
+  try {
+    await f.source.pollWatchedRepo(REPO)
+    const before = checkpoint()
+    const updatedAt = ciTime(1)
+    f.setNow(updatedAt)
+    const initial = Array.from({ length: 101 }, (_, index) => ciRun({ id: 1000 + index, updatedAt }))
+    const shifted = [...initial.slice(1), ciRun({ id: 2000, updatedAt })]
+    let reads = 0
+    f.script[endpoint] = args => ciPage(reads++ === 0 ? initial : shifted, args)
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(checkpoint(), before)
+    assert.match((await f.source.status()).repos[REPO].ciError, /page boundary changed/)
+    assert.equal(f.triggers().filter(row => row.source?.event === 'ci-update').length, 0)
+
+    f.script[endpoint] = args => ciPage(shifted, args)
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    const ids = f.triggers().map(row => row.source.ci.runId)
+    assert.equal(checkpoint(), updatedAt)
+    assert.equal(ids.length, 101)
+    assert.equal(ids.filter(id => id === '1100').length, 1)
+    assert.equal(ids.filter(id => id === '2000').length, 1)
+    assert.equal(f.posts.length, 0)
   } finally { reopened?.store.close(); f.cleanup() }
 })
 
@@ -299,6 +1247,7 @@ test('guarded CI splits capped creation windows and holds its checkpoint on a sa
 test('guarded GitHub intake reaches the workspace owner only after human approval and never sends a GitHub reply', async () => {
   const f = fixture({ guarded: true, script: { ['repos/' + REPO + '/issues']: [issue({ number: 40 })] } })
   try {
+    f.registry.bindSession(f.repoCfg.ownerId, 'fixture-workspace-owner')
     const deferred = new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
       owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } })
     f.router.installDeferred(deferred)
@@ -356,6 +1305,490 @@ test('disabling guarded intake while a GitHub read is in flight prevents later a
     assert.equal(readFileSync(watermarkPath(f.store.stateDir), 'utf8'), before)
     assert.equal((await f.source.pollWatchedRepo(REPO)).disabled, true)
   } finally { release?.(); f.cleanup() }
+})
+
+test('guarded polling keeps both bindings paused after an in-flight origin swap until restored', async () => {
+  const second = { repo: 'Ghost233/AnotherRepo', workspace: 'Second', cwd: '/fixture/second' }
+  const f = fixture({ guarded: true, repos: [REPO_CFG, second] })
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let stalePoll
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    const origins = new Map([[REPO_CFG.cwd, REPO], [second.cwd, second.repo]])
+    f.source.git = async ([, cwd]) => 'https://github.com/' + origins.get(cwd) + '.git'
+    await f.source.pollAll()
+    const checkpoint = () => JSON.parse(readFileSync(watermarkPath(f.store.stateDir), 'utf8')).repos[REPO]
+    const before = checkpoint()
+    const item = { ...issue(), id: 4200 }
+    const endpoint = 'repos/' + REPO + '/issues'
+    f.setNow(ciTime(2))
+    f.script[endpoint] = async () => { entered.resolve(); await release.promise; return [item] }
+    stalePoll = f.source.pollWatchedRepo(REPO)
+    await entered.promise
+    origins.set(REPO_CFG.cwd, second.repo)
+    origins.set(second.cwd, REPO)
+    release.resolve()
+    assert.equal((await stalePoll).triggered, 0)
+    assert.deepEqual(checkpoint(), before)
+    assert.equal(f.triggers().length, 0)
+    assert.equal(f.tickets().length, 0)
+    assert.deepEqual(await f.source.watchedRepos(), [])
+    assert.equal(await f.source.pollWatchedRepo(REPO), null)
+    origins.set(REPO_CFG.cwd, REPO)
+    origins.set(second.cwd, second.repo)
+    const current = (await f.source.watchedRepos()).find(binding => binding.repo === REPO)
+    assert.equal(current.cwd, REPO_CFG.cwd)
+    assert.equal((await f.source.pollWatchedRepo(REPO)).triggered, 1)
+    assert.deepEqual(f.tickets().map(ticket => ticket.owner), [current.ownerId])
+    assert.equal((await f.source.pollWatchedRepo(REPO)).triggered, 0)
+    assert.equal(f.posts.length, 0)
+  } finally { release.resolve(); await stalePoll?.catch(() => {}); f.cleanup() }
+})
+
+test('workspace repository identity must be explicitly bound and origin drift cannot transfer it', async () => {
+  const second = { repo: 'Ghost233/AnotherRepo', workspace: 'Second', cwd: '/fixture/second' }
+  const f = fixture({ guarded: true, bindGitHub: false, repos: [REPO_CFG, second] })
+  try {
+    const ownerA = f.registry.get(f.repoCfg.ownerId)
+    const ownerB = f.registry.list().find(owner => owner.workspace === second.workspace)
+    const origins = new Map([[REPO_CFG.cwd, REPO], [second.cwd, second.repo]])
+    f.source.git = async ([, cwd]) => 'https://github.com/' + origins.get(cwd) + '.git'
+    assert.deepEqual(await f.source.watchedRepos(), [], 'legacy names and paths do not silently authorize their current origins')
+    assert.match((await f.source.status()).resolveErrors['repo:' + REPO_CFG.cwd], /confirm|确认/i)
+    f.registry.configureWorkspace({ workspaceId: ownerA.workspaceId, workspace: ownerA.workspace, cwd: ownerA.cwd,
+      repositories: [{ name: REPO_CFG.workspace, cwd: REPO_CFG.cwd, githubRepo: REPO }] })
+    f.registry.configureWorkspace({ workspaceId: ownerB.workspaceId, workspace: ownerB.workspace, cwd: ownerB.cwd,
+      repositories: [{ name: second.workspace, cwd: second.cwd, githubRepo: second.repo }] })
+    assert.deepEqual((await f.source.watchedRepos()).map(row => row.repo).sort(), [REPO, second.repo].sort())
+    origins.set(REPO_CFG.cwd, 'outsider/Changed')
+    assert.deepEqual((await f.source.watchedRepos()).map(row => row.repo), [second.repo])
+    assert.match((await f.source.status()).resolveErrors['repo:' + REPO_CFG.cwd], /origin|变更/i)
+    await assert.rejects(f.source.verifyResultObject(ownerA.id,
+      { repo: 'outsider/Changed', itemKind: 'issue', issueNumber: 7 }), /binding/i)
+    assert.throws(() => f.registry.configureWorkspace({ workspaceId: ownerA.workspaceId, workspace: ownerA.workspace, cwd: ownerA.cwd,
+      repositories: [{ name: REPO_CFG.workspace, cwd: REPO_CFG.cwd, githubRepo: 'outsider/Changed' }] }), /identity|身份|移除/i)
+    origins.set(REPO_CFG.cwd, REPO)
+    assert.deepEqual((await f.source.watchedRepos()).map(row => row.repo).sort(), [REPO, second.repo].sort())
+  } finally { f.cleanup() }
+})
+
+test('guarded GitHub routes recheck the checkout after waiting to commit the ticket', async () => {
+  const f = fixture({ guarded: true })
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let poll
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    f.script['repos/' + REPO + '/issues'] = [issue()]
+    const route = f.router.routeBackground.bind(f.router)
+    f.router.routeBackground = async request => {
+      entered.resolve()
+      await release.promise
+      return route(request)
+    }
+    poll = f.source.pollWatchedRepo(REPO)
+    await entered.promise
+    f.source.git = async () => 'https://github.com/Ghost233/DifferentOrigin.git'
+    release.resolve()
+    assert.equal((await poll).triggered, 0)
+    assert.equal(f.tickets().length, 0)
+    assert.equal(f.triggers().length, 0)
+  } finally { release.resolve(); await poll?.catch(() => {}); f.cleanup() }
+})
+
+test('guarded first discovery of a manually linked Issue observes the original ticket through restart', async () => {
+  const f = fixture({ guarded: true })
+  let reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'session-linked-l2')
+    const ticketId = 'linked-before-discovery', at = f.source.now()
+    const item = { ...issue(), id: 4200 }
+    const endpoint = 'repos/' + REPO + '/issues'
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId, stage: 'working', mechanism: 'local-analysis',
+      authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    await f.source.pollWatchedRepo(REPO)
+    f.script[endpoint + '/42'] = item
+    await f.router.bindGitHubResult({ ticketId, targets: [item.html_url], primary: item.html_url })
+    f.setNow(ciTime(1))
+    f.script[endpoint] = [item]
+    f.script[endpoint + '?sort=updated'] = [{ ...item, updated_at: ciTime(1) }]
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.tickets().map(ticket => ticket.id), [ticketId])
+    assert.deepEqual(f.triggers().map(row => [row.kind, row.source.event, row.ticketId]), [['github-observed', 'item-update', ticketId]])
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.deepEqual(await reopened.source.handleIssueEvent(item, f.repoCfg), { deduped: true, ticketId })
+    assert.deepEqual(await reopened.source.handleCommentEvent(comment({ id: 600 }), f.repoCfg, { deliver: false }),
+      { routed: true, ticketId, ownerId: owner.id })
+    assert.deepEqual(f.tickets().map(ticket => ticket.id), [ticketId])
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('an older GitHub snapshot cannot replace a later unchanged observation after restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const original = { ...issue(), id: 4200 }
+  const f = fixture({ guarded: true, script: { [endpoint]: [original], [endpoint + '/42']: original } })
+  let reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'session-linked-l2')
+    const ticketId = 'linked-stale-update', at = f.source.now()
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId, stage: 'working', mechanism: 'local-analysis',
+      authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [original.html_url], primary: original.html_url })
+    const current = { ...original, body: 'current state', updated_at: '2026-11-15T00:00:03Z' }
+    f.setNow('2026-11-15T00:00:03Z')
+    f.script[endpoint + '?sort=updated'] = [current]
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:00:05Z')
+    f.script[endpoint + '?sort=updated'] = [{ ...current, updated_at: '2026-11-15T00:00:05Z' }]
+    await f.source.pollWatchedRepo(REPO)
+    f.store.close()
+    f.setNow('2026-11-15T00:00:06Z')
+    f.script[endpoint + '?sort=updated'] = [{ ...current, body: 'stale state', updated_at: '2026-11-15T00:00:04Z' }]
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = () => reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'item-update')
+    assert.deepEqual(observed().map(row => [row.ticketId, row.source.snapshot.body]), [[ticketId, 'current state']])
+    f.script[endpoint + '?sort=updated'] = [{ ...current, body: 'same-second revision', updated_at: '2026-11-15T00:00:05Z' }]
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.deepEqual(observed().map(row => [row.ticketId, row.source.snapshot.body]),
+      [[ticketId, 'current state'], [ticketId, 'same-second revision']])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('existing out-of-order GitHub observations do not make a stale snapshot current after upgrade', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const original = { ...issue(), id: 4200 }
+  const f = fixture({ guarded: true, script: { [endpoint]: [original], [endpoint + '/42']: original } })
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'session-linked-l2')
+    const ticketId = 'linked-legacy-stale-update', at = f.source.now()
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId, stage: 'working', mechanism: 'local-analysis',
+      authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [original.html_url], primary: original.html_url })
+    const insert = f.store.db.prepare('INSERT INTO trigger (id, value, at) VALUES (?, ?, ?)')
+    for (const [id, updatedAt, body, labels] of [['a', '2026-11-15T00:00:03Z', 'current state', ['bot:ignore']],
+      ['b', '2026-11-15T00:00:01Z', 'older state', []]]) {
+      const triggerId = 'github:' + REPO.toLowerCase() + ':issue:42:update:' + id.repeat(64)
+      const source = { kind: 'github', repo: REPO, issueNumber: 42, itemKind: 'issue', event: 'item-update', updatedAt,
+        snapshot: { title: original.title, body, state: 'open', stateReason: null, mergedAt: null, labels } }
+      insert.run(triggerId, JSON.stringify({ id: triggerId, kind: 'github-observed', ticketId, source }), at)
+    }
+    f.setNow('2026-11-15T00:00:04Z')
+    f.script[endpoint + '?sort=updated'] = [{ ...original, body: 'stale intermediate', updated_at: '2026-11-15T00:00:02Z' }]
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.triggers().filter(row => row.source?.event === 'item-update').length, 2)
+    await f.source.handleCommentEvent(comment({ id: 6003 }), f.repoCfg, { deliver: false })
+    const commentTrigger = f.triggers().find(row => row.source?.commentId === 6003)
+    assert.equal(commentTrigger.policy.reason, 'bot-ignore')
+    assert.equal(f.outbox().filter(row => row.triggerId === commentTrigger.id && row.kind === 'workspace-github-update').length, 0)
+  } finally { f.cleanup() }
+})
+
+test('a failed GitHub observation checkpoint preserves the already recorded update for restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const original = { ...issue(), id: 4200 }
+  const f = fixture({ guarded: true, script: { [endpoint]: [original], [endpoint + '/42']: original } })
+  let reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'session-linked-l2')
+    const ticketId = 'linked-checkpoint-failure', at = f.source.now()
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId, stage: 'working', mechanism: 'local-analysis',
+      authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [original.html_url], primary: original.html_url })
+    const before = f.source.watermarks.repos[REPO].itemsSince
+    const set = f.store.set.bind(f.store)
+    f.store.set = (key, value) => {
+      if (key.endsWith(':update:observed-at')) throw new Error('fixture observation checkpoint failed')
+      return set(key, value)
+    }
+    f.setNow('2026-11-15T00:00:03Z')
+    f.script[endpoint + '?sort=updated'] = [{ ...original, body: 'persisted once', updated_at: '2026-11-15T00:00:03Z' }]
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /fixture observation checkpoint failed/)
+    assert.equal(f.source.watermarks.repos[REPO].itemsSince, before)
+    assert.equal(f.triggers().filter(row => row.source?.event === 'item-update').length, 1)
+    f.store.close()
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'item-update')
+    assert.deepEqual(observed.map(row => [row.ticketId, row.source.snapshot.body]), [[ticketId, 'persisted once']])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('delayed GitHub item updates and comments reach their linked ticket after a poll and restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const original = { ...issue(), id: 4200 }
+  const updatedAt = '2026-11-15T00:00:01Z'
+  const update = { ...original, body: 'visible after the first scan', updated_at: updatedAt }
+  const lateComment = comment({ id: 6001, body: 'comment visible after the first scan', createdAt: updatedAt })
+  const olderAt = '2026-11-14T23:59:30Z'
+  const olderUpdate = { ...issue({ number: 41 }), updated_at: olderAt }
+  const olderComment = comment({ id: 6000, createdAt: olderAt })
+  const pendingLegacyComment = comment({ id: 6002, body: 'pending since the old comment checkpoint',
+    createdAt: '2026-11-14T23:59:50Z' })
+  let visible = false
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: [original],
+    [endpoint + '/42']: original,
+    [endpoint + '?sort=updated']: () => {
+      return visible ? [update, olderUpdate] : []
+    },
+    [endpoint + '/comments']: args => {
+      const since = new URLSearchParams(args[1].split('?')[1]).get('since')
+      return visible ? [olderComment, pendingLegacyComment, lateComment].filter(row => Date.parse(row.updated_at) > Date.parse(since)) : []
+    },
+  } })
+  let reopened
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'session-linked-l2')
+    const ticketId = 'linked-before-delayed-update', at = f.source.now()
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId, stage: 'working', mechanism: 'local-analysis',
+      authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [original.html_url], primary: original.html_url })
+    const saved = JSON.parse(readFileSync(watermarkPath(f.store.stateDir), 'utf8'))
+    delete saved.repos[REPO].intakeStartedAt
+    saved.repos[REPO].commentsSince = '2026-11-14T23:59:40Z'
+    writeFileSync(watermarkPath(f.store.stateDir), JSON.stringify(saved))
+    delete f.source.watermarks.repos[REPO].intakeStartedAt
+    f.source.watermarks.repos[REPO].commentsSince = saved.repos[REPO].commentsSince
+    f.setNow('2026-11-15T00:00:02Z')
+    await f.source.pollWatchedRepo(REPO)
+    f.store.close()
+    visible = true
+    f.setNow('2026-11-15T00:00:04Z')
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => ['item-update', 'comment'].includes(row.source?.event))
+    assert.deepEqual(observed.map(row => [row.source.event, row.ticketId, row.source.snapshot.body]), [
+      ['item-update', ticketId, update.body], ['comment', ticketId, lateComment.body],
+      ['comment', ticketId, pendingLegacyComment.body],
+    ])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('periodic reconciliation retries a failed sweep and recovers late linked updates and comments once', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const original = { ...issue(), id: 4200, updated_at: '2026-11-14T23:00:00Z' }
+  const update = { ...original, body: 'late linked issue update', updated_at: '2026-11-15T00:01:00Z' }
+  const late = comment({ id: 6001, body: 'late linked comment', createdAt: '2026-11-15T00:01:00Z' })
+  const old = comment({ id: 5999, body: 'before the baseline', createdAt: '2026-11-14T23:00:00Z' })
+  let visible = false, failSweep = true, sweepReads = 0, reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: [original],
+    [endpoint + '/42']: original,
+    [endpoint + '?sort=updated']: () => visible ? [update] : [],
+    [endpoint + '/comments']: args => {
+      const query = new URLSearchParams(args[1].split('?')[1])
+      if (!visible || query.has('since')) return []
+      sweepReads++
+      if (failSweep) return new Error('fixture reconciliation page unavailable')
+      assert.equal(query.get('sort'), 'updated')
+      assert.equal(query.get('direction'), 'desc')
+      return [late, old]
+    },
+  } })
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'reconcile-linked-owner')
+    const ticketId = 'reconcile-linked-ticket', at = f.source.now()
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    f.router.github = f.source
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [original.html_url], primary: original.html_url })
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    const before = structuredClone(f.source.watermarks.repos[REPO])
+    visible = true
+    f.setNow('2026-11-15T01:01:00Z')
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /fixture reconciliation page unavailable/)
+    assert.equal(f.source.watermarks.repos[REPO].itemsSince, before.itemsSince)
+    assert.equal(f.source.watermarks.repos[REPO].commentsSince, before.commentsSince)
+    assert.equal(f.source.watermarks.repos[REPO].intakeReconciledAt, before.intakeReconciledAt)
+    assert.equal(f.triggers().filter(row => row.source?.event === 'item-update').length, 1)
+    f.store.close()
+    failSweep = false
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.equal(sweepReads, 2, 'a successful sweep is not repeated on the next short poll')
+    assert.equal(reopened.source.watermarks.repos[REPO].intakeReconciledAt, '2026-11-15T01:01:00.000Z')
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => ['item-update', 'comment'].includes(row.source?.event))
+    assert.deepEqual(observed.map(row => [row.source.event, row.ticketId, row.source.snapshot.body]),
+      [['item-update', ticketId, update.body], ['comment', ticketId, late.body]])
+    assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('periodic comment reconciliation does not commit when a boundary comment changes identity or contents', async () => {
+  const endpoint = 'repos/' + REPO + '/issues/comments'
+  const comments = Array.from({ length: 31 }, (_, i) => comment({ id: 6000 + i, body: 'fixture-' + i,
+    createdAt: '2026-11-15T00:01:00Z' }))
+  let pageOneReads = 0
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => {
+      const query = new URLSearchParams(args[1].split('?')[1])
+      if (query.has('since')) return []
+      const page = Number(query.get('page'))
+      if (page === 1) {
+        pageOneReads++
+        return pageOneReads === 1 ? comments.slice(0, 30)
+          : comments.slice(0, 30).map((row, i) => i ? row : { ...row, body: 'changed', user: { login: 'outsider' } })
+      }
+      return comments.slice(30)
+    },
+  } })
+  try {
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    const before = structuredClone(f.source.watermarks.repos[REPO])
+    f.setNow('2026-11-15T01:01:00Z')
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /comment page boundary changed/)
+    assert.equal(f.source.watermarks.repos[REPO].itemsSince, before.itemsSince)
+    assert.equal(f.triggers().filter(row => row.source?.event === 'comment').length, 0)
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('a linked PR update is recovered when GitHub since filtering lags the unfiltered list', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const original = { ...issue({ number: 42, pr: true }), id: 4200,
+    html_url: 'https://github.com/' + REPO + '/pull/42', updated_at: '2026-11-14T23:00:00Z' }
+  const update = { ...original, body: 'the PR update is visible without since', updated_at: '2026-11-15T00:00:01Z' }
+  let changed = false, reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => [changed ? update : original],
+    [endpoint + '/42']: original,
+    [endpoint + '?sort=updated']: args => {
+      const query = new URLSearchParams(args[1].split('?')[1])
+      return changed && !query.has('since') ? [update] : []
+    },
+  } })
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'session-linked-l2')
+    const ticketId = 'linked-pr-since-delay', at = f.source.now()
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    f.router.github = f.source
+    f.store.db.prepare('INSERT INTO ticket (id, value) VALUES (?, ?)').run(ticketId, JSON.stringify({
+      id: ticketId, owner: owner.id, workspaceId: owner.workspaceId, targetSession: owner.sessionId,
+      stage: 'working', mechanism: 'local-analysis', authorization: { actor: 'user', source: 'dsh', at }, createdAt: at, updatedAt: at,
+    }))
+    await f.source.pollWatchedRepo(REPO)
+    await f.router.bindGitHubResult({ ticketId, targets: [original.html_url], primary: original.html_url })
+    changed = true
+    f.setNow('2026-11-15T00:00:02Z')
+    await f.source.pollWatchedRepo(REPO)
+    f.store.close()
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    const observed = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'item-update' && row.ticketId === ticketId)
+    assert.equal(observed.length, 1)
+    assert.equal(observed[0].source.snapshot.body, update.body)
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('the descending update scan skips future snapshots and stops at the local overlap', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const future = { ...issue({ number: 98 }), updated_at: '2026-11-15T00:00:03Z' }
+  const current = { ...issue({ number: 99 }), updated_at: '2026-11-15T00:00:01Z' }
+  const older = Array.from({ length: 98 }, (_, i) => ({ ...issue({ number: 100 + i }), updated_at: '2026-11-14T23:59:00Z' }))
+  let active = false, updateReads = 0
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: [issue({ number: 200 })],
+    [endpoint + '?sort=updated']: args => {
+      if (!active) return []
+      const query = new URLSearchParams(args[1].split('?')[1])
+      assert.equal(query.get('direction'), 'desc')
+      assert.equal(query.has('since'), false)
+      assert.equal(query.get('page'), '1', 'the local boundary must stop pagination')
+      updateReads++
+      return [future, current, ...older]
+    },
+  } })
+  try {
+    await f.source.pollWatchedRepo(REPO)
+    active = true
+    f.setNow('2026-11-15T00:00:02Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'item-update').map(row => row.source.issueNumber), [99])
+    f.setNow('2026-11-15T00:00:04Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'item-update').map(row => row.source.issueNumber), [99, 98])
+    assert.equal(updateReads, 2)
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('a delayed lower-numbered GitHub issue is discovered after a newer issue', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const historical = issue({ number: 40 })
+  const createdAt = '2026-11-15T00:00:01Z'
+  const lower = { ...issue({ number: 41 }), created_at: createdAt }
+  const higher = { ...issue({ number: 42 }), created_at: createdAt }
+  let visible = [historical]
+  const f = fixture({ guarded: true, script: { [endpoint]: () => visible } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:00:02Z')
+    visible = [higher, historical]
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:00:04Z')
+    visible = [lower, historical]
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.source.watermarks.repos[REPO].maxNumber, 42)
+    visible = [higher, lower, historical]
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'issue')
+      .map(row => row.source.issueNumber).sort((a, b) => a - b), [41, 42])
+  } finally { f.cleanup() }
 })
 
 test('guarded Issue and PR revisions keep their original tickets, with audit-only comments and inactive changes', async () => {
@@ -800,6 +2233,677 @@ test('bootstrap reads only the newest issue or PR and records its number', async
     assert.deepEqual(issueReads, [['api', issues + '?state=all&sort=created&direction=desc&per_page=1&page=1', '--hostname', 'github.com']])
     assert.equal(f.reads.filter(args => args[1].startsWith(issues + '/comments?')).length, 1)
   } finally { f.cleanup() }
+})
+
+test('guarded initial discovery preserves the takeover second through a failed page and restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const f = fixture({ guarded: true })
+  let restored
+  try {
+    let failPage = true
+    const started = '2026-11-15T00:00:00.000Z'
+    const make = (number, created, login = 'Ghost233') => ({ ...issue({ number, login }), id: number + 9000,
+      created_at: created, updated_at: created })
+    const items = [make(243, '2026-11-15T00:00:02Z'), make(242, '2026-11-15T00:00:00Z'),
+      ...Array.from({ length: 100 }, (_, i) => make(241 - i, '2026-11-15T00:00:00Z', 'outsider')),
+      ...Array.from({ length: 141 }, (_, i) => make(141 - i, '2026-11-14T23:59:00Z'))]
+    const pages = []
+    f.script[endpoint] = args => {
+      const params = new URLSearchParams(args[1].split('?')[1])
+      const page = Number(params.get('page')), size = Number(params.get('per_page'))
+      pages.push(page)
+      if (page === 2 && failPage) throw new Error('initial page two failed')
+      return items.slice((page - 1) * size, page * size)
+    }
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /initial page two failed/)
+    assert.equal(f.source.watermarks.repos[REPO].intakeStartedAt, started)
+    assert.equal(f.source.watermarks.repos[REPO].initialized, false)
+    assert.equal(f.tickets().length, 0)
+    f.store.close()
+    f.setNow('2026-11-15T00:01:00Z')
+    failPage = false
+    restored = f.reopen()
+    restored.router.installDeferred(new DeferredRegistry({ store: restored.store, tasks: restored.router.tasks, now: restored.source.now,
+      owners: { currentBinding: id => restored.router.registry.get(id), isOwnerSession: id => restored.router.registry.isOwnerSession(id) } }))
+    const first = await restored.source.pollWatchedRepo(REPO)
+    assert.equal(first.initialized, true)
+    assert.equal(first.triggered, 2)
+    const tickets = () => restored.store.db.prepare('SELECT value FROM ticket').all().map(row => JSON.parse(row.value))
+    assert.deepEqual(tickets().map(row => row.triggerId).sort(), [242, 243].map(number => 'github:' + REPO + ':issue:' + number))
+    assert.ok(tickets().every(row => row.stage === 'person/confirm'))
+    assert.equal(restored.source.watermarks.repos[REPO].maxNumber, 243)
+    await restored.source.pollWatchedRepo(REPO)
+    assert.equal(tickets().length, 2)
+    assert.ok(pages.includes(2))
+    assert.equal(f.posts.length, 0)
+  } finally { restored?.store.close(); f.cleanup() }
+})
+
+test('guarded baseline does not treat an older transferred historical issue as new after list changes', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const make = (number, createdAt) => ({ ...issue({ number }), id: number + 9000,
+    created_at: createdAt, updated_at: createdAt })
+  let items = [...Array.from({ length: 100 }, (_, i) => make(200 - i, '2026-11-14T23:59:00Z')),
+    make(201, '2026-11-14T22:00:00Z')]
+  const f = fixture({ guarded: true, script: { [endpoint]: args => {
+    const params = new URLSearchParams(args[1].split('?')[1])
+    const page = Number(params.get('page')), size = Number(params.get('per_page'))
+    return items.slice((page - 1) * size, page * size)
+  } } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.tickets().length, 0)
+    items = items.filter(item => item.number !== 200)
+    f.setNow('2026-11-15T00:01:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.tickets().length, 0, 'historical transferred issue must not create a task')
+    assert.equal(f.source.watermarks.repos[REPO].maxNumber, 201)
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('read-only precheck baseline includes older transferred historical issue numbers', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const make = (number, createdAt) => ({ ...issue({ number }), id: number + 9000,
+    created_at: createdAt, updated_at: createdAt })
+  let items = [...Array.from({ length: 100 }, (_, i) => make(200 - i, '2026-11-14T23:59:00Z')),
+    make(201, '2026-11-14T22:00:00Z')]
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => {
+      const params = new URLSearchParams(args[1].split('?')[1])
+      const page = Number(params.get('page')), size = Number(params.get('per_page'))
+      return items.slice((page - 1) * size, page * size)
+    },
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    const first = (await f.source.precheckAll()).reports[0]
+    assert.equal(first.baseline, true)
+    items = items.filter(item => item.number !== 200)
+    const next = (await f.source.precheckAll()).reports[0]
+    assert.deepEqual(next.newItems, [], 'a historical transferred issue is not a new precheck finding')
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('a historical baseline page failure leaves both sources retryable after restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const make = (number, createdAt) => ({ ...issue({ number }), id: number + 9000,
+    created_at: createdAt, updated_at: createdAt })
+  let items = [...Array.from({ length: 100 }, (_, i) => make(200 - i, '2026-11-14T23:59:00Z')),
+    make(201, '2026-11-14T22:00:00Z')]
+  let fail = true, reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => {
+      const params = new URLSearchParams(args[1].split('?')[1])
+      const page = Number(params.get('page')), size = Number(params.get('per_page'))
+      if (page === 2 && fail) throw new Error('historical baseline page failed')
+      return items.slice((page - 1) * size, page * size)
+    },
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /historical baseline page failed/)
+    assert.equal(f.source.watermarks.repos[REPO].initialized, false)
+    assert.equal(f.tickets().length, 0)
+    const firstReport = (await f.source.precheckAll()).reports[0]
+    assert.match(firstReport.error, /historical baseline page failed/)
+    assert.equal(f.store.get('github:precheck:' + REPO.toLowerCase()), undefined)
+    f.store.close()
+    f.setNow('2026-11-15T00:01:00Z')
+    fail = false
+    items = [make(202, '2026-11-15T00:00:30Z'), ...items]
+    reopened = f.reopen()
+    reopened.router.installDeferred(new DeferredRegistry({ store: reopened.store, tasks: reopened.router.tasks, now: reopened.source.now,
+      owners: { currentBinding: id => reopened.router.registry.get(id), isOwnerSession: id => reopened.router.registry.isOwnerSession(id) } }))
+    await reopened.source.pollWatchedRepo(REPO)
+    const triggers = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+    assert.deepEqual(triggers.filter(row => row.source?.event === 'issue').map(row => row.source.issueNumber), [202])
+    assert.equal(reopened.source.watermarks.repos[REPO].maxNumber, 202)
+    assert.equal((await reopened.source.precheckAll()).reports[0].baseline, true)
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a duplicated issue across historical baseline pages cannot advance a checkpoint', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const page = Array.from({ length: 100 }, (_, i) => ({ ...issue({ number: 200 - i }),
+    created_at: '2026-11-14T23:59:00Z' }))
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => Number(new URLSearchParams(args[1].split('?')[1]).get('page')) === 1 ? page : [page[0]],
+  } })
+  try {
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /duplicate.*issue/i)
+    assert.equal(f.source.watermarks.repos[REPO].initialized, false)
+    assert.equal(f.tickets().length, 0)
+  } finally { f.cleanup() }
+})
+
+test('an issue transferred during initial intake is not absorbed into the historical baseline', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const historical = { ...issue({ number: 200 }), id: 9200, created_at: '2026-11-14T23:59:00Z', updated_at: '2026-11-14T23:59:00Z' }
+  const transferred = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-14T22:00:00Z', updated_at: '2026-11-15T00:00:01Z' }
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => {
+      f.setNow('2026-11-15T00:00:02Z')
+      return [historical, transferred]
+    },
+    [endpoint + '?sort=updated']: () => [transferred],
+    [endpoint + '/201/timeline']: [{ id: 4201, event: 'transferred', created_at: '2026-11-15T00:00:01Z' }],
+  } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    await f.source.pollWatchedRepo(REPO)
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'issue').map(row => row.source.issueNumber), [201])
+    assert.equal(f.tickets().length, 1)
+    assert.equal(f.tickets()[0].stage, 'person/confirm')
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('precheck retains a transfer during its initial scan without reporting a historical edit', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const edited = { ...issue({ number: 200 }), id: 9200, created_at: '2026-11-14T23:59:00Z', updated_at: '2026-11-15T00:00:01Z' }
+  const transferred = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-14T22:00:00Z', updated_at: '2026-11-15T00:00:01Z' }
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => {
+      f.setNow('2026-11-15T00:00:02Z')
+      return [edited, transferred]
+    },
+    [endpoint + '?sort=updated']: () => [edited, transferred],
+    [endpoint + '/200/timeline']: [{ id: 4200, event: 'labeled', created_at: '2026-11-15T00:00:01Z' }],
+    [endpoint + '/201/timeline']: [{ id: 4201, event: 'transferred', created_at: '2026-11-15T00:00:01Z' }],
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    const first = (await f.source.precheckAll()).reports[0]
+    const next = (await f.source.precheckAll()).reports[0]
+    assert.equal(first.baseline, true)
+    assert.deepEqual([...first.newItems, ...next.newItems].map(item => item.number), [201])
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems, [])
+    assert.equal(f.posts.length, 0)
+    assert.equal(f.tickets().length, 0)
+  } finally { f.cleanup() }
+})
+
+test('a failed first precheck resumes its original transfer boundary after restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const transferred = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-14T22:00:00Z', updated_at: '2026-11-15T00:00:01Z' }
+  let fail = true, reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => { f.setNow('2026-11-15T00:00:02Z'); return [transferred] },
+    [endpoint + '/201/timeline']: () => fail ? new Error('timeline unavailable')
+      : [{ id: 4201, event: 'transferred', created_at: '2026-11-15T00:00:01Z' }],
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    assert.match((await f.source.precheckAll()).reports[0].error, /timeline unavailable/)
+    assert.equal(f.store.get('github:precheck:' + REPO.toLowerCase()), undefined)
+    f.store.close()
+    fail = false
+    reopened = f.reopen()
+    const result = (await reopened.source.precheckAll()).reports[0]
+    assert.deepEqual(result.newItems.map(item => item.number), [201])
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a failed transfer timeline leaves initial intake retryable after restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const transferred = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-14T22:00:00Z', updated_at: '2026-11-15T00:00:01Z' }
+  let fail = true, reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => { f.setNow('2026-11-15T00:00:02Z'); return [transferred] },
+    [endpoint + '/201/timeline']: () => fail ? new Error('timeline unavailable')
+      : [{ id: 4201, event: 'transferred', created_at: '2026-11-15T00:00:01Z' }],
+  } })
+  try {
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /timeline unavailable/)
+    assert.equal(f.source.watermarks.repos[REPO].initialized, false)
+    assert.equal(f.tickets().length, 0)
+    f.store.close()
+    fail = false
+    reopened = f.reopen()
+    reopened.router.installDeferred(new DeferredRegistry({ store: reopened.store, tasks: reopened.router.tasks, now: reopened.source.now,
+      owners: { currentBinding: id => reopened.router.registry.get(id), isOwnerSession: id => reopened.router.registry.isOwnerSession(id) } }))
+    await reopened.source.pollWatchedRepo(REPO)
+    const tickets = reopened.store.db.prepare('SELECT value FROM ticket').all().map(row => JSON.parse(String(row.value)))
+    assert.equal(tickets.length, 1)
+    assert.equal(tickets[0].triggerId, 'github:' + REPO + ':issue:201')
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a moving transfer timeline cannot advance the initial checkpoint', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const transferred = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-14T22:00:00Z', updated_at: '2026-11-15T00:00:01Z' }
+  const events = Array.from({ length: 30 }, (_, i) => ({ id: i + 1, event: 'labeled', created_at: '2026-11-14T22:00:00Z' }))
+  let pageOneReads = 0
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => { f.setNow('2026-11-15T00:00:02Z'); return [transferred] },
+    [endpoint + '/201/timeline']: args => {
+      const page = Number(new URLSearchParams(args[1].split('?')[1]).get('page'))
+      if (page === 1) return ++pageOneReads === 1 ? events : events.slice(1)
+      return [{ id: 4201, event: 'transferred', created_at: '2026-11-15T00:00:01Z' }]
+    },
+  } })
+  try {
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /timeline page boundary changed/)
+    assert.equal(f.source.watermarks.repos[REPO].initialized, false)
+    assert.equal(f.tickets().length, 0)
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('an updated ignore label is honored during initial intake', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const fresh = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  const ignored = { ...fresh, labels: [{ name: 'bot:ignore' }], updated_at: '2026-11-15T00:00:02Z' }
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => { f.setNow('2026-11-15T00:00:03Z'); return [fresh] },
+    [endpoint + '?sort=updated']: () => [ignored],
+  } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.tickets().length, 0)
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('a transferred issue appearing behind historical pages reaches its workspace after restart', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const make = (number, createdAt, updatedAt = createdAt) => ({ ...issue({ number }), id: number + 9000,
+    created_at: createdAt, updated_at: updatedAt })
+  const history = Array.from({ length: 100 }, (_, i) => make(200 - i, '2026-11-14T23:59:00Z'))
+  const later = make(202, '2026-11-15T00:00:01Z')
+  const transferred = make(201, '2026-11-14T22:00:00Z', '2026-11-15T00:00:03Z')
+  let items = history, updated = [], reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => {
+      const params = new URLSearchParams(args[1].split('?')[1])
+      const page = Number(params.get('page')), size = Number(params.get('per_page'))
+      return items.slice((page - 1) * size, page * size)
+    },
+    [endpoint + '?sort=updated']: () => updated,
+  } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:00:02Z')
+    items = [later, ...history]
+    await f.source.pollWatchedRepo(REPO)
+    f.store.close()
+    f.setNow('2026-11-15T00:00:04Z')
+    items = [later, ...history, transferred]
+    updated = [transferred]
+    reopened = f.reopen()
+    reopened.router.installDeferred(new DeferredRegistry({ store: reopened.store, tasks: reopened.router.tasks, now: reopened.source.now,
+      owners: { currentBinding: id => reopened.router.registry.get(id), isOwnerSession: id => reopened.router.registry.isOwnerSession(id) } }))
+    await reopened.source.pollWatchedRepo(REPO)
+    await reopened.source.pollWatchedRepo(REPO)
+    const triggers = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+    assert.deepEqual(triggers.filter(row => row.source?.event === 'issue').map(row => row.source.issueNumber).sort(), [201, 202])
+    const tickets = reopened.store.db.prepare('SELECT value FROM ticket').all().map(row => JSON.parse(String(row.value)))
+    assert.equal(tickets.length, 2)
+    assert.ok(tickets.every(ticket => ticket.stage === 'person/confirm'))
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('an older checkpoint adopts its saved maximum without replaying historical updates', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const historical = { ...issue({ number: 201 }), id: 9201, updated_at: '2026-11-15T00:00:01Z' }
+  let updated = [], reopened
+  const f = fixture({ guarded: true, script: { [endpoint]: [issue({ number: 202 })],
+    [endpoint + '?sort=updated']: () => updated } })
+  try {
+    await f.source.pollWatchedRepo(REPO)
+    const saved = JSON.parse(readFileSync(watermarkPath(f.store.stateDir), 'utf8'))
+    delete saved.repos[REPO].baselineMaxNumber
+    writeFileSync(watermarkPath(f.store.stateDir), JSON.stringify(saved))
+    f.store.close()
+    f.setNow('2026-11-15T00:00:02Z')
+    updated = [historical]
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.equal(reopened.source.watermarks.repos[REPO].baselineMaxNumber, 202)
+    assert.equal(reopened.store.db.prepare('SELECT count(*) AS n FROM ticket').get().n, 0)
+    const triggers = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+    assert.equal(triggers.filter(row => row.source?.event === 'issue').length, 0)
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('periodic intake and precheck recover an unseen transferred issue beyond the short overlap', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const history = { ...issue({ number: 200 }), id: 9200, created_at: '2026-11-14T23:59:00Z', updated_at: '2026-11-14T23:59:00Z' }
+  const higher = { ...issue({ number: 202 }), id: 9202, created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  const transfer = { ...issue({ number: 201 }), id: 9201, created_at: '2026-11-14T22:00:00Z', updated_at: '2026-11-15T00:00:02Z' }
+  let items = [history], updates = [], reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => {
+      const query = new URLSearchParams(args[1].split('?')[1])
+      const page = Number(query.get('page')), size = Number(query.get('per_page'))
+      return items.slice((page - 1) * size, page * size)
+    },
+    [endpoint + '?sort=updated']: () => updates,
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal((await f.source.precheckAll()).reports[0].baseline, true)
+    items = [higher, history]
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollWatchedRepo(REPO)
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems.map(row => row.number), [202])
+    f.store.close()
+    items = [higher, history, transfer]
+    updates = [transfer, higher, history]
+    f.setNow('2026-11-15T01:01:00Z')
+    reopened = f.reopen()
+    reopened.router.installDeferred(new DeferredRegistry({ store: reopened.store, tasks: reopened.router.tasks, now: reopened.source.now,
+      owners: { currentBinding: id => reopened.router.registry.get(id), isOwnerSession: id => reopened.router.registry.isOwnerSession(id) } }))
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.deepEqual((await reopened.source.precheckAll()).reports[0].newItems.map(row => row.number), [201])
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.deepEqual((await reopened.source.precheckAll()).reports[0].newItems, [])
+    const triggers = reopened.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(String(row.value)))
+      .filter(row => row.source?.event === 'issue')
+    assert.deepEqual(triggers.map(row => row.source.issueNumber).sort((a, b) => a - b), [201, 202])
+    assert.deepEqual(f.posts, [])
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a failed periodic repository reconciliation does not block another repository or lose its own retry', async () => {
+  const other = { repo: 'Ghost233/Other', workspace: 'Other', cwd: '/Volumes/home/Other', enabled: true }
+  const make = (repo, number, timestamp) => ({ ...issue({ number }), id: number + (repo === REPO ? 9000 : 10000),
+    html_url: 'https://github.com/' + repo + '/issues/' + number, created_at: timestamp, updated_at: timestamp })
+  const oldA = make(REPO, 40, '2026-11-14T23:00:00Z'), oldB = make(other.repo, 40, '2026-11-14T23:00:00Z')
+  const lateA = make(REPO, 41, '2026-11-15T00:01:00Z'), lateB = make(other.repo, 41, '2026-11-15T00:01:00Z')
+  let visible = false, failA = true
+  const f = fixture({ guarded: true, repos: [REPO_CFG, other], script: {
+    ['repos/' + REPO + '/issues']: [oldA],
+    ['repos/' + other.repo + '/issues']: [oldB],
+    ['repos/' + REPO + '/issues?sort=updated']: () => !visible ? [] : failA ? new Error('fixture repo A unavailable') : [lateA],
+    ['repos/' + other.repo + '/issues?sort=updated']: () => visible ? [lateB] : [],
+  } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollAll()
+    f.setNow('2026-11-15T00:10:00Z')
+    await f.source.pollAll()
+    const before = structuredClone(f.source.watermarks.repos[REPO])
+    visible = true
+    f.setNow('2026-11-15T01:01:00Z')
+    await f.source.pollAll()
+    assert.equal(f.source.watermarks.repos[REPO].itemsSince, before.itemsSince)
+    assert.equal(f.source.watermarks.repos[REPO].intakeReconciledAt, before.intakeReconciledAt)
+    assert.equal(f.source.watermarks.repos[other.repo].intakeReconciledAt, '2026-11-15T01:01:00.000Z')
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'issue').map(row => row.source.repo), [other.repo])
+    failA = false
+    await f.source.pollAll()
+    await f.source.pollAll()
+    assert.deepEqual(f.triggers().filter(row => row.source?.event === 'issue').map(row => row.source.repo).sort(), [REPO, other.repo].sort())
+    assert.deepEqual(f.posts, [])
+  } finally { f.cleanup() }
+})
+
+test('read-only precheck finds a newly transferred issue behind historical pages once', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const make = (number, createdAt, updatedAt = createdAt) => ({ ...issue({ number }), id: number + 9000,
+    created_at: createdAt, updated_at: updatedAt })
+  const history = Array.from({ length: 100 }, (_, i) => make(200 - i, '2026-11-14T23:59:00Z'))
+  const later = make(202, '2026-11-15T00:00:01Z')
+  const transferred = make(201, '2026-11-14T22:00:00Z', '2026-11-15T00:00:03Z')
+  let items = history, updated = [], reopened
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: args => {
+      const params = new URLSearchParams(args[1].split('?')[1])
+      const page = Number(params.get('page')), size = Number(params.get('per_page'))
+      return items.slice((page - 1) * size, page * size)
+    },
+    [endpoint + '?sort=updated']: () => updated,
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    assert.equal((await f.source.precheckAll()).reports[0].baseline, true)
+    f.setNow('2026-11-15T00:00:02Z')
+    items = [later, ...history]
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems.map(item => item.number), [202])
+    f.store.close()
+    f.setNow('2026-11-15T00:00:04Z')
+    items = [later, ...history, transferred]
+    updated = [transferred]
+    reopened = f.reopen()
+    assert.deepEqual((await reopened.source.precheckAll()).reports[0].newItems.map(item => item.number), [201])
+    assert.deepEqual((await reopened.source.precheckAll()).reports[0].newItems, [])
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a failed read-only precheck does not mark an unseen issue as reported', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const old = { ...issue({ number: 40 }), updated_at: '2026-11-14T23:00:00Z' }
+  const current = { ...issue({ number: 41 }), created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  let items = [old], fail = false
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => items,
+    'search/issues': () => fail ? new Error('synthetic precheck count failure') : { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    assert.equal((await f.source.precheckAll()).reports[0].baseline, true)
+    const before = f.store.get('github:precheck:' + REPO.toLowerCase())
+    items = [current, old]
+    fail = true
+    f.setNow('2026-11-15T00:00:02Z')
+    assert.match((await f.source.precheckAll()).reports[0].error, /synthetic precheck count failure/)
+    assert.deepEqual(f.store.get('github:precheck:' + REPO.toLowerCase()), before)
+    assert.equal(f.store.get('github:precheck-seen:' + REPO.toLowerCase() + ':issue:41'), undefined)
+    fail = false
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems.map(item => item.number), [41])
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems, [])
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('a precheck checkpoint write failure rolls back newly reported issue identities', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const old = { ...issue({ number: 40 }), updated_at: '2026-11-14T23:00:00Z' }
+  const current = { ...issue({ number: 41 }), created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  let items = [old], fail = false
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => items, 'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  const save = f.store.set.bind(f.store)
+  try {
+    assert.equal((await f.source.precheckAll()).reports[0].baseline, true)
+    const key = 'github:precheck:' + REPO.toLowerCase()
+    const before = f.store.get(key)
+    f.store.set = (name, value) => {
+      if (fail && name === key) throw new Error('synthetic precheck checkpoint write failure')
+      return save(name, value)
+    }
+    items = [current, old]
+    fail = true
+    f.setNow('2026-11-15T00:00:02Z')
+    assert.match((await f.source.precheckAll()).reports[0].error, /checkpoint write failure/)
+    assert.deepEqual(f.store.get(key), before)
+    assert.equal(f.store.get('github:precheck-seen:' + REPO.toLowerCase() + ':issue:41'), undefined)
+    fail = false
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems.map(item => item.number), [41])
+    assert.deepEqual((await f.source.precheckAll()).reports[0].newItems, [])
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('read-only precheck does not replace a newer new-issue snapshot with a stale update listing', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const old = { ...issue({ number: 40 }), updated_at: '2026-11-14T23:00:00Z' }
+  const current = { ...issue({ number: 41, labels: ['bot:ignore'] }),
+    created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:03Z' }
+  const stale = { ...current, labels: [], updated_at: '2026-11-15T00:00:02Z' }
+  let items = [old], updated = []
+  const f = fixture({ guarded: true, script: {
+    [endpoint]: () => items, [endpoint + '?sort=updated']: () => updated,
+    'search/issues': { total_count: 0, incomplete_results: false },
+  } })
+  try {
+    assert.equal((await f.source.precheckAll()).reports[0].baseline, true)
+    f.setNow('2026-11-15T00:00:03Z')
+    items = [current, old]
+    updated = [stale]
+    const findings = (await f.source.precheckAll()).reports[0].newItems
+    assert.deepEqual(findings.map(item => [item.number, item.ignored]), [[41, true]])
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('new intake respects a newer bot:ignore snapshot from the update listing', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const old = { ...issue({ number: 40 }), updated_at: '2026-11-14T23:00:00Z' }
+  const stale = { ...issue({ number: 41 }), created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  const current = { ...stale, labels: [{ name: 'bot:ignore' }], updated_at: '2026-11-15T00:00:02Z' }
+  let items = [old], updated = [], reopened
+  const f = fixture({ guarded: true, script: { [endpoint]: () => items, [endpoint + '?sort=updated']: () => updated } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    f.setNow('2026-11-15T00:00:03Z')
+    items = [stale, old]
+    updated = [current]
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.tickets().length, 0, 'newer bot:ignore must prevent a pending task')
+    assert.ok(f.triggers().some(row => row.dropped === 'bot-ignore'))
+    f.store.close()
+    reopened = f.reopen()
+    await reopened.source.pollWatchedRepo(REPO)
+    assert.equal(reopened.store.db.prepare('SELECT count(*) AS n FROM ticket').get().n, 0)
+    assert.equal(f.posts.length, 0)
+  } finally { reopened?.store.close(); f.cleanup() }
+})
+
+test('a same-second snapshot with an unavailable author cannot inherit earlier authorization', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const old = { ...issue({ number: 40 }), updated_at: '2026-11-14T23:00:00Z' }
+  const candidate = { ...issue({ number: 41 }), created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  const unavailable = { ...candidate, user: null }
+  let items = [old], updated = []
+  const f = fixture({ guarded: true, script: { [endpoint]: () => items, [endpoint + '?sort=updated']: () => updated } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    const before = f.source.watermarks.repos[REPO].maxNumber
+    f.setNow('2026-11-15T00:00:02Z')
+    items = [candidate, old]
+    updated = [unavailable]
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /conflicting.*snapshot/i)
+    assert.equal(f.tickets().length, 0)
+    assert.equal(f.source.watermarks.repos[REPO].maxNumber, before)
+    updated = [candidate]
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.tickets().length, 1)
+    assert.equal(f.tickets()[0].stage, 'person/confirm')
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('conflicting same-second ignore snapshots keep the GitHub checkpoint retryable', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const old = { ...issue({ number: 40 }), updated_at: '2026-11-14T23:00:00Z' }
+  const candidate = { ...issue({ number: 41 }), created_at: '2026-11-15T00:00:01Z', updated_at: '2026-11-15T00:00:01Z' }
+  const ignored = { ...candidate, labels: [{ name: 'bot:ignore' }] }
+  let items = [old], updated = []
+  const f = fixture({ guarded: true, script: { [endpoint]: () => items, [endpoint + '?sort=updated']: () => updated } })
+  try {
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    await f.source.pollWatchedRepo(REPO)
+    const itemCheckpoint = () => {
+      const { maxNumber, itemsSince, commentsSince, baselineMaxNumber } =
+        JSON.parse(readFileSync(watermarkPath(f.store.stateDir), 'utf8')).repos[REPO]
+      return { maxNumber, itemsSince, commentsSince, baselineMaxNumber }
+    }
+    const before = itemCheckpoint()
+    f.setNow('2026-11-15T00:00:02Z')
+    items = [candidate, old]
+    updated = [ignored]
+    await assert.rejects(f.source.pollWatchedRepo(REPO), /conflicting.*snapshot/i)
+    assert.equal(f.tickets().length, 0)
+    assert.deepEqual(itemCheckpoint(), before)
+    items = [ignored, old]
+    await f.source.pollWatchedRepo(REPO)
+    assert.equal(f.tickets().length, 0)
+    assert.ok(f.triggers().some(row => row.dropped === 'bot-ignore'))
+    assert.equal(f.posts.length, 0)
+  } finally { f.cleanup() }
+})
+
+test('guarded PR head-only changes return once to the original workspace ticket', async () => {
+  const endpoint = 'repos/' + REPO + '/issues'
+  const f = fixture({ guarded: true })
+  let restored
+  try {
+    const owner = f.registry.bindSession(f.repoCfg.ownerId, 'original-workspace-l2')
+    f.router.installDeferred(new DeferredRegistry({ store: f.store, tasks: f.router.tasks, now: f.source.now,
+      owners: { currentBinding: id => f.registry.get(id), isOwnerSession: id => f.registry.isOwnerSession(id) } }))
+    const pull = { ...issue({ number: 43, pr: true }), id: 9043,
+      created_at: '2026-11-14T23:59:00Z', updated_at: '2026-11-14T23:59:00Z' }
+    let sha = 'a'.repeat(40), detailReads = 0, detailRepo = REPO
+    f.script[endpoint] = [pull]
+    f.script['repos/' + REPO + '/pulls/43'] = () => {
+      detailReads++
+      return { number: 43, head: { sha }, base: { repo: { full_name: detailRepo } } }
+    }
+    await f.source.pollWatchedRepo(REPO)
+    const created = await f.source.handleIssueEvent(pull, f.repoCfg)
+    await f.router.resolveDeferred({ requestId: f.router.getTicket(created.ticketId).deferred.requestId,
+      channel: 'panel', decision: 'approve' })
+    await f.router.tick()
+    const revision = '2026-11-15T00:00:02Z'
+    sha = 'b'.repeat(40)
+    f.setNow(revision)
+    f.script[endpoint + '?sort=updated'] = [{ ...pull, updated_at: revision }]
+    assert.equal((await f.source.pollWatchedRepo(REPO)).triggered, 1)
+    const update = f.triggers().find(row => row.source?.snapshot?.headSha === sha)
+    assert.equal(update.ticketId, created.ticketId)
+    assert.equal(update.source.itemKind, 'pr')
+    assert.equal(f.tickets().length, 1)
+    assert.ok(detailReads >= 2)
+    f.store.close()
+    restored = f.reopen()
+    await restored.source.pollWatchedRepo(REPO)
+    const rows = restored.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(row.value))
+    assert.equal(rows.filter(row => row.source?.snapshot?.headSha === sha).length, 1)
+    assert.equal(restored.router.getTicket(created.ticketId).owner, owner.id)
+    sha = 'c'.repeat(40)
+    await restored.source.pollWatchedRepo(REPO)
+    let current = restored.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(row.value))
+    assert.equal(current.filter(row => row.source?.snapshot?.headSha === sha && row.ticketId === created.ticketId).length, 1,
+      'two different head SHAs in the same timestamp second remain distinguishable')
+    sha = 'd'.repeat(40)
+    detailRepo = 'outsider/different'
+    await assert.rejects(restored.source.pollWatchedRepo(REPO), /PR detail does not match/)
+    current = restored.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(row.value))
+    assert.equal(current.filter(row => row.source?.snapshot?.headSha === sha).length, 0)
+    detailRepo = REPO
+    await restored.source.pollWatchedRepo(REPO)
+    current = restored.store.db.prepare('SELECT value FROM trigger').all().map(row => JSON.parse(row.value))
+    assert.equal(current.filter(row => row.source?.snapshot?.headSha === sha && row.ticketId === created.ticketId).length, 1)
+    assert.equal(f.posts.length, 0)
+  } finally { restored?.store.close(); f.cleanup() }
 })
 
 test('a new issue above the watermark: ack recorded with the badge, routed to the repo owner with the source mark; re-poll dedups', async () => {

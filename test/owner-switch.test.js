@@ -129,6 +129,32 @@ test('a switch queues while busy, commits the initialized owner, then archives t
   assert.deepEqual(changes, ['waiting', 'preparing', 'committed', 'completed'])
 })
 
+test('a workspace replacement waits for native initialization and attachment before committing', async t => {
+  const { switchSvc: { book, registry }, ports, hosts, effects } = fixture(t)
+  const owner = registry.configureWorkspace({ workspaceId: 'fixture-workspace', workspace: 'Fixture', cwd: '/work/fixture', repositories: [] })
+  const oldSessionId = 'session-workspace-old'
+  hosts.set(oldSessionId, { state: 'idle', agentPreset: 'hub-bot-owner' })
+  registry.bindSession(owner.id, oldSessionId)
+  let ready = false, checks = 0
+  ports.prepareForCommit = async ({ owner: current, sessionId, requestId }) => {
+    checks++
+    assert.equal(current.id, owner.id)
+    assert.equal(sessionId, operation.newSessionId)
+    assert.equal(requestId, operation.initializationRequestId)
+    return ready
+  }
+  const operation = book.request({ ownerId: owner.id, expectedSessionId: oldSessionId })
+  await book.tick()
+  assert.equal(book.get({ ownerId: owner.id, operationId: operation.operationId }).status, 'preparing')
+  assert.equal(registry.get(owner.id).sessionId, oldSessionId)
+  assert.equal(effects.filter(effect => effect[0] === 'prompt').length, 1)
+  ready = true
+  await book.tick()
+  assert.equal(registry.get(owner.id).sessionId, operation.newSessionId)
+  assert.equal(effects.filter(effect => effect[0] === 'prompt').length, 1)
+  assert.equal(checks, 2)
+})
+
 test('a confirmed handoff is frozen at acceptance and only sent as background to the replacement', async t => {
   const facts = '负责人权威事实：任务 W-32 等待验收。已存授权仅限读取。'
   const { switchSvc, ownerId, hosts, effects, handoffReads, reopen } = fixture(t, () => facts)

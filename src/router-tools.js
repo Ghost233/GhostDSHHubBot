@@ -30,7 +30,7 @@ export const inject = ['tools', 'systemPrompt', 'sessionController', 'sessionPer
  */
 function hub(ctx) {
   const found = ctx.reflect.get('hubBot', false) ?? getHub()
-  if (!found) throw new Error('hub-bot root plugin is not running in this profile — the router tools need its store and Sessions port')
+  if (!found || found.store?.closed) throw new Error('hub-bot root plugin is not running in this profile — the router tools need its store and Sessions port')
   return found
 }
 
@@ -76,6 +76,24 @@ export async function readTurnInputs(exec, { includeContent = false, inheritRetr
     inputs.unshift(...originInputs.reverse())
   }
   return inputs
+}
+
+/** Inspect the caller's own request. The model's assignment cannot grant write or test authority. */
+export function nativeTopicWork(text) {
+  if (!text) return undefined
+  const request = text.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|^>.*$/gmu, ' ')
+  const repoPattern = /(?<![\w./-])[a-z0-9-]+\/[a-z0-9_.-]*[a-z0-9_-](?![\w/-]|\.[\w.-])/giu
+  const firstClause = request.split(/[，。；！？;!?\n]/u, 1)[0].trim()
+  // Only a direct request to do the work may create an execution scope. Reports,
+  // hypothetical questions and instructions quoted for analysis stay in the topic.
+  const imperative = firstClause.replace(/^(?:(?:请你?|麻烦你?|帮我|替我|先|只)\s*)+/u, '')
+    .replace(/^(?:在|对|给)\s*(?:这个专题|[\w./-]+(?:\s*专题)?)(?:里|中)?\s*/u, '')
+    .replace(/^please\s+/iu, '')
+  if (!/^(?:修复|修正|修一下|修改|改一下|重构|实现|跑(?:一下)?测试|运行(?:本地)?测试|(?:fix|repair|modify|refactor|implement|run (?:the )?(?:local )?tests)\b)/iu.test(imperative)
+    || /[?？]/u.test(request)) return undefined
+  const repositories = new Map([...request.matchAll(repoPattern)].map(([slug]) => [slug.toLowerCase(), slug]))
+  if (repositories.size !== 1) throw new Error('请在原生交办中点名一个已登记仓库的 owner/repo。')
+  return { repository: repositories.values().next().value, assignment: text }
 }
 
 export function directNativeInput(inputs) {
@@ -137,7 +155,7 @@ export async function currentInput(api, exec, { ownerId = 'chief', directOnly = 
 }
 
 export function apply(ctx) {
-  const api = hub(ctx)
+  const api = new Proxy(hub(ctx), { get: (_previous, key) => hub(ctx)[key] })
   if (typeof ctx.tools.restrict !== 'function' || typeof ctx.tools.guard !== 'function') {
     throw new Error('The L1 router requires DSH scoped tool restrictions and guards.')
   }

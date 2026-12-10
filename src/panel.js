@@ -19,6 +19,7 @@ import { readGitHubResult, readGitHubResultDelivery, validGitHubRepo, workspaceG
 import { validateChiefModel, validateFeishuWorkspaceBindings } from './config.js'
 import { projectFeishuReportDelivery } from './owner-facts.js'
 import { projectTopicMemory } from './openviking.js'
+import { analysisFeishuOrigin } from './official-im.js'
 
 /** The overlay file holding panel-written settings (stateDir, 0600). */
 export const SETTINGS_FILE = 'hub-bot.settings.json'
@@ -583,8 +584,8 @@ function compareTicketStage(a, b) {
   return (OVERVIEW_STAGES.get(a.stage) ?? OVERVIEW_STAGES.size) - (OVERVIEW_STAGES.get(b.stage) ?? OVERVIEW_STAGES.size)
 }
 
-function readFeishuReport(store, ticket) {
-  const { triggerId, at } = ticket.feishuReport
+function readFeishuReport(store, ticket, binding) {
+  const { triggerId, at, discussionTriggerId } = binding
   const trigger = readStoredRow(store, 'trigger', triggerId)
   const origin = trigger?.source?.workspaceFeishu
   const deliveries = store.db.prepare(`SELECT value FROM outbox
@@ -600,17 +601,17 @@ function readFeishuReport(store, ticket) {
       return { triggerId: id, at, message, messageKey: source.imMessageKey, messageId: source.platformMessageId,
         reference: source.feishuReference ?? null, ...feishuFollowup }
     })
-  const { discussionTriggerId } = ticket.feishuReport
   const discussion = discussionTriggerId && readStoredRow(store, 'trigger', discussionTriggerId)?.source?.workspaceFeishu
   const discussions = discussion && store.db.prepare(`SELECT value FROM trigger
     WHERE json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.source.workspaceFeishu.rootTriggerId') = ?
       AND json_extract(value, '$.topicDiscussion.topicTicketId') IS NOT NULL ORDER BY rowid`).all(ticket.id, discussionTriggerId)
     .map(({ value }) => {
-      const { id, at, source, topicDiscussion } = JSON.parse(String(value))
+      const { id, at, source, policy, topicDiscussion } = JSON.parse(String(value))
       const intake = readStoredRow(store, 'outbox', 'out-hub-bot-workspace-feishu-topic-discussion-' + id)
       const conclusion = readStoredRow(store, 'outbox', 'out-feishu-topic-conclusion-' + id)
       return { triggerId: id, at, messageId: source.platformMessageId, sessionId: topicDiscussion.sessionId,
-        state: conclusion?.deliveryStatus ?? (topicDiscussion.result ? 'pending-review' : intake?.admissionState === 'admitting'
+        state: conclusion?.deliveryStatus ?? (policy?.reason === 'incomplete-content' ? 'recorded'
+          : topicDiscussion.result ? 'pending-review' : intake?.admissionState === 'admitting'
           && intake.state === 'queued' ? 'unconfirmed' : intake?.state),
         ...(conclusion && { operationId: conclusion.operationId, receipt: conclusion.receipt ?? null }) }
     })
@@ -642,6 +643,8 @@ function projectTicket(ticket, { store, trigger, owner, findOutbox, compact, lis
   }) : undefined
   const githubOrigin = workspaceGitHubResultTarget(owner, trigger)
   const githubBinding = ticket.githubResult ?? (githubOrigin && { targets: [githubOrigin], primary: githubOrigin.url })
+  const analysisOrigin = analysisFeishuOrigin(ticket, trigger)
+  const feishuBinding = ticket.feishuReport ?? (analysisOrigin && { triggerId: trigger.id, at: trigger.at })
   const divisions = ticket.divisionIds && readDivisions(store, ticket)
   const summaryRow = !compact && divisions && ticket.resultVersion && findOutbox('out-' + crossRepoSummaryKey(ticket))
   const summaryDelivery = !compact && divisions && ticket.resultVersion && {
@@ -660,17 +663,21 @@ function projectTicket(ticket, { store, trigger, owner, findOutbox, compact, lis
     ...(divisions && { title: ticket.title, workspaceId: ticket.workspaceId,
       ...(compact ? { divisionCount: divisions.length } : { divisions }) }),
     ...(ticket.topicTypeKey && { title: ticket.title, workspaceId: ticket.workspaceId, topicTypeKey: ticket.topicTypeKey }),
+    ...(!compact && ticket.nativeWatch && { nativeWatch: ticket.nativeWatch }),
     ...(topic && { round: ticket.round ?? 1, topicSessionId: ticket.topicSessionId,
       ...(!compact && { assignment: ticket.assignment ?? null, roundHistory,
-        topicWait: ticket.topicWait ?? null, topicHandoff: ticket.topicHandoff ?? null }) }),
+        topicWait: ticket.topicWait ?? null, topicHandoff: ticket.topicHandoff ?? null,
+        ...(ticket.topicExecutionResult && { topicExecutionResult: ticket.topicExecutionResult }) }) }),
     ...(memory && { memory }),
     ...(summaryDelivery && { summaryDelivery }),
     ...(ticket.resultVersion && { resultVersion: ticket.resultVersion }),
     ...(githubBinding?.primary && { githubResultLinked: true }),
+    ...(analysisOrigin && stage === 'person/review' && { requiresFeishuSummary: true }),
     ...(owner?.kind === 'workspace' && (['local-analysis', 'topic-analysis'].includes(ticket.mechanism) || divisions
       || githubOrigin) && { canBindGitHubResult: true }),
     ...(!compact && githubBinding && { githubResult: ticket.githubResult ? readGitHubResult(store, ticket) : githubBinding }),
-    ...(!compact && ticket.feishuReport && { feishuReport: readFeishuReport(store, ticket) }),
+    ...(!compact && feishuBinding && { feishuReport: readFeishuReport(store, ticket, feishuBinding) }),
+    ...(!compact && ticket.review && { review: ticket.review }),
     recoveryPending: ticket.recoveryPending === true,
     ...(attentionReason && { attentionReason: compact ? excerpt(attentionReason, 240) : attentionReason }),
     authorization: compact ? null : ticket.authorization ?? null,
@@ -701,12 +708,12 @@ export function readTicketDetail({ store, registry, ticketId, listDir = listDirC
     findOutbox: id => readStoredRow(store, 'outbox', id),
     listDir,
   })
-  const ci = store.db.prepare(`SELECT id, json_extract(value, '$.source.ci') AS run,
+  const ci = store.db.prepare(`SELECT id, json_extract(value, '$.source.ci') AS run, json_extract(value, '$.source.repo') AS repo,
     json_extract(value, '$.source.historical') AS historical FROM trigger
     WHERE json_extract(value, '$.ticketId') = ? AND json_extract(value, '$.ownerId') = ?
       AND json_extract(value, '$.source.event') = 'ci-update'
     ORDER BY rowid DESC LIMIT 30`).all(ticketId, ticket.owner)
-  if (ci.length) detail.githubCi = ci.map(row => ({ triggerId: row.id, ...JSON.parse(row.run), historical: Boolean(row.historical) }))
+  if (ci.length) detail.githubCi = ci.map(row => ({ triggerId: row.id, repo: row.repo, ...JSON.parse(row.run), historical: Boolean(row.historical) }))
   return detail
 }
 

@@ -37,8 +37,17 @@ function fixture() {
     effect: fn => effects.push(fn()),
   }
   apply(ctx)
-  return { registered, hub, personaText, restrictions, guards, events, effects }
+  return { ctx, registered, hub, personaText, restrictions, guards, events, effects }
 }
+
+test('an existing L1 tool resolves the current Hub after its root plugin is replaced', async () => {
+  const { ctx, registered, hub } = fixture()
+  const replacement = { ...hub, registry: { ...hub.registry, list: () => [{ id: 'workspace-new', kind: 'workspace' }] } }
+  hub.registry = { findByCurrentSession() { throw new Error('old database is closed') } }
+  ctx.reflect.get = () => replacement
+  const result = await registered.get('list_owners').execute({}, { agent: { id: 'chief-fixture' } })
+  assert.deepEqual(result.owners.map(owner => owner.id), ['workspace-new'])
+})
 
 test('a native retry inherits an external turn while a fresh user instruction has its own scope', async () => {
   const message = (seq, kind, rpcId) => ({ seq, type: 'user/message', data: { source: { kind, rpcId } } })

@@ -171,7 +171,7 @@ test('S04 regression: the resolved feishu section never carries plaintext creden
   const omitted = resolveConfig({ ...valid() })
   assert.deepEqual(omitted.feishu, { enabled: false }, '默认飞书段只有开关，没有凭据字段')
   const disabled = resolveConfig({ ...valid(), feishu: { enabled: false, botOpenId: 'ou_fake_bot' } })
-  assert.deepEqual(disabled.feishu, { enabled: false, botOpenId: 'ou_fake_bot' }, '纯引用式字段原样保留')
+  assert.deepEqual(disabled.feishu, { enabled: false }, '旧机器人 ID 仅在读取旧配置时兼容')
   assert.equal(Object.hasOwn(disabled.feishu, 'appId'), false, '解析结果不含 appId')
   assert.equal(Object.hasOwn(disabled.feishu, 'appSecret'), false, '解析结果不含 appSecret')
   // 形状不对的 feishu 段仍然按老规矩拒绝（这条边界没被凭据迁移放松）。
@@ -179,10 +179,10 @@ test('S04 regression: the resolved feishu section never carries plaintext creden
   assert.throws(() => resolveConfig({ ...valid(), feishu: { nope: 1 } }), ConfigError)
 })
 
-test('S04 regression: credentialRef addresses only Hub Bot grant records', () => {
+test('legacy Feishu credential references are accepted during upgrade and never enter runtime settings', () => {
   const credentialRef = 'hub-bot/old-assistant'
   const resolved = resolveConfig({ ...valid(), feishu: { enabled: true, credentialRef } })
-  assert.equal(resolved.feishu.credentialRef, credentialRef)
+  assert.equal(resolved.feishu.credentialRef, undefined)
   for (const ref of ['other-plugin/feishu', 'hub-bot/a/b', 'plaintext-fixture-secret']) {
     assert.throws(() => resolveConfig({ ...valid(), feishu: { credentialRef: ref } }), error => {
       assert.match(error.message, /feishu[.]credentialRef/)

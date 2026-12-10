@@ -27,6 +27,72 @@ test('one DSH workspace owns multiple explicitly bound repositories and conflict
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('a new workspace owner is started before attachment and a lost initialization receipt is reconciled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-owner-blank-recovery-'))
+  let store = new Store(dir)
+  const workspaceId = 'fixture-workspace', cwd = '/fixture/workspace'
+  let created, started = false, attached = false, attempts = 0, receipt
+  const order = []
+  const sessions = {
+    async create(request) {
+      order.push('create')
+      assert.equal(request.cwd, cwd)
+      assert.equal(request.workspaceId, undefined, 'the browser cannot reuse an unattached owner as a workspace draft')
+      assert.equal(request.agentPreset, 'hub-bot-owner')
+      created = { sessionId: request.sessionId, cwd, agentPreset: request.agentPreset }
+      return created
+    },
+    async inspectCreated(id, requestedWorkspace) {
+      return created?.sessionId === id ? { ...created, workspaceId: attached && requestedWorkspace === workspaceId ? workspaceId : null } : null
+    },
+    async ownerPreset() { return 'hub-bot-owner' },
+    async prompt(request) {
+      order.push('prompt')
+      assert.equal(attached, false)
+      attempts++
+      started = true
+      throw new Error('the host accepted the initialization but its response was lost')
+    },
+    async hasPromptReceipt() { return receipt },
+    async hasStartedPrompt() { return started },
+    async attachWorkspace(request) {
+      order.push('attach')
+      assert.equal(started, true)
+      assert.equal(request.workspaceId, workspaceId)
+      assert.equal(request.sessionId, created.sessionId)
+      attached = true
+    },
+    isArchived: () => false,
+  }
+  const placer = { ownerWorkspace: async () => ({ workspaceId, path: cwd }), ensureUnarchived: async () => {} }
+  try {
+    let registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
+    const owner = registry.configureWorkspace({ workspaceId, workspace: 'Fixture', cwd, repositories: [] })
+    let router = new Router({ store, registry, sessions, placer })
+    router.ownerInitializationGuardReady = () => false
+    await assert.rejects(router.openWorkspaceOwner(owner.id), /保护尚未就绪/)
+    assert.equal(attempts, 0)
+    assert.equal(attached, false)
+    router.ownerInitializationGuardReady = () => true
+    await assert.rejects(router.openWorkspaceOwner(owner.id), /lost/)
+    assert.equal(registry.get(owner.id).sessionId, null)
+    assert.equal(attached, false)
+    store.close()
+    store = new Store(dir)
+    registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
+    router = new Router({ store, registry, sessions, placer })
+    await assert.rejects(router.openWorkspaceOwner(owner.id), /待核实/)
+    assert.equal(attempts, 1, 'an unknown receipt cannot launch another initialization')
+    assert.equal(attached, false)
+    receipt = true
+    const resumed = await router.openWorkspaceOwner(owner.id)
+    assert.equal(resumed.sessionId, created.sessionId)
+    assert.equal(attempts, 1, 'recovery must not send a second initialization')
+    assert.deepEqual(order, ['create', 'prompt', 'attach'])
+    assert.equal((await router.openWorkspaceOwner(owner.id)).sessionId, created.sessionId)
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('two repository events and an original issue update reach the same workspace owner without crossing tickets', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-workspace-events-'))
   const store = new Store(dir)
@@ -34,7 +100,7 @@ test('two repository events and an original issue update reach the same workspac
     const registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
     registry.ensureChief({ cwd: '/fixture/home', workspace: 'Home' })
     const owner = registry.configureWorkspace({ workspaceId: 'dsh-workspace-a', workspace: 'Workspace A', cwd: '/fixture/workspace-a',
-      repositories: [{ name: 'Alpha', cwd: '/fixture/home/Alpha' }, { name: 'Beta', cwd: '/fixture/home/Beta' }] })
+      repositories: [{ name: 'Alpha', cwd: '/fixture/home/Alpha', githubRepo: 'fixture/Alpha' }, { name: 'Beta', cwd: '/fixture/home/Beta', githubRepo: 'fixture/Beta' }] })
     registry.bindSession(owner.id, 'workspace-a-session')
     const calls = []
     const sessions = { async prompt(request) { calls.push(request); return { accepted: true } },
@@ -46,7 +112,8 @@ test('two repository events and an original issue update reach the same workspac
       isOwnerSession: id => registry.isOwnerSession(id) } })
     router.installDeferred(deferred)
     const source = new GitHubSource({ store, registry, router, sessions, guarded: true,
-      config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} } })
+      config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} },
+      git: async ([, cwd]) => 'https://github.com/fixture/' + cwd.split('/').at(-1) + '.git' })
     const cfg = name => ({ repo: 'fixture/' + name, ownerId: owner.id, workspace: owner.workspace,
       cwd: '/fixture/home/' + name, repoName: name })
     const item = name => ({ number: 7, title: name, body: 'external data', state: 'open', user: { login: 'owner' }, labels: [],
@@ -103,7 +170,7 @@ test('a stalled repository poll does not prevent another repository from advanci
   try {
     const registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
     const owner = registry.configureWorkspace({ workspaceId: 'ws-poll', workspace: 'Poll', cwd: '/fixture/workspace',
-      repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha' }, { name: 'Beta', cwd: '/fixture/Beta' }] })
+      repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha', githubRepo: 'fixture/Alpha' }, { name: 'Beta', cwd: '/fixture/Beta', githubRepo: 'fixture/Beta' }] })
     registry.bindSession(owner.id, 'workspace-poll-session')
     const sessions = { async prompt() { return { accepted: true } } }
     const router = new Router({ store, registry, sessions })
@@ -146,9 +213,9 @@ test('two workspace bindings resolving to the same GitHub repository are both re
   try {
     const registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
     registry.configureWorkspace({ workspaceId: 'ws-a', workspace: 'A', cwd: '/fixture/a',
-      repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha' }] })
+      repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha', githubRepo: 'fixture/same' }] })
     registry.configureWorkspace({ workspaceId: 'ws-b', workspace: 'B', cwd: '/fixture/b',
-      repositories: [{ name: 'Beta', cwd: '/fixture/Beta' }] })
+      repositories: [{ name: 'Beta', cwd: '/fixture/Beta', githubRepo: 'fixture/same' }] })
     const source = new GitHubSource({ store, registry, router: {}, guarded: true,
       config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} },
       git: async () => 'https://github.com/fixture/same.git' })
@@ -163,7 +230,7 @@ test('a GitHub event awaiting approval cannot run after its repository is unboun
   const store = new Store(dir)
   try {
     const registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
-    const input = { workspaceId: 'ws-a', workspace: 'A', cwd: '/fixture/a', repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha' }] }
+    const input = { workspaceId: 'ws-a', workspace: 'A', cwd: '/fixture/a', repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha', githubRepo: 'fixture/Alpha' }] }
     const owner = registry.configureWorkspace(input)
     registry.bindSession(owner.id, 'workspace-a-session')
     const calls = []
@@ -172,7 +239,8 @@ test('a GitHub event awaiting approval cannot run after its repository is unboun
     router.installDeferred(new DeferredRegistry({ store, tasks: router.tasks, owners: { currentBinding: id => registry.get(id),
       isOwnerSession: id => registry.isOwnerSession(id) } }))
     const source = new GitHubSource({ store, registry, router, sessions, guarded: true,
-      config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} } })
+      config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} },
+      git: async () => 'https://github.com/fixture/Alpha.git' })
     const cfg = { repo: 'fixture/Alpha', ownerId: owner.id, workspace: 'A', cwd: '/fixture/Alpha', repoName: 'Alpha' }
     const item = { number: 8, title: 'fixture', body: 'data', state: 'open', user: { login: 'owner' }, labels: [] }
     const received = await source.handleIssueEvent(item, cfg)
@@ -189,7 +257,7 @@ test('a repository unbound during owner verification is not delivered after appr
   const store = new Store(dir), gate = Promise.withResolvers(), entered = Promise.withResolvers()
   try {
     const registry = new OwnerRegistry(store, { scratchRoot: join(dir, 'scratch') })
-    const input = { workspaceId: 'ws-a', workspace: 'A', cwd: '/fixture/a', repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha' }] }
+    const input = { workspaceId: 'ws-a', workspace: 'A', cwd: '/fixture/a', repositories: [{ name: 'Alpha', cwd: '/fixture/Alpha', githubRepo: 'fixture/Alpha' }] }
     const owner = registry.configureWorkspace(input)
     registry.bindSession(owner.id, 'workspace-a-session')
     const calls = []
@@ -199,7 +267,8 @@ test('a repository unbound during owner verification is not delivered after appr
     router.installDeferred(new DeferredRegistry({ store, tasks: router.tasks, owners: { currentBinding: id => registry.get(id),
       isOwnerSession: id => registry.isOwnerSession(id) } }))
     const source = new GitHubSource({ store, registry, router, sessions, guarded: true,
-      config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} } })
+      config: { enabled: true, intakeEnabled: true, loginAllowlist: ['owner'] }, logger: { info() {}, warn() {} },
+      git: async () => 'https://github.com/fixture/Alpha.git' })
     const cfg = { repo: 'fixture/Alpha', ownerId: owner.id, workspace: 'A', cwd: '/fixture/Alpha', repoName: 'Alpha' }
     const received = await source.handleIssueEvent({ number: 9, title: 'fixture', body: 'data', state: 'open', user: { login: 'owner' }, labels: [] }, cfg)
     const requestId = router.getTicket(received.ticketId).deferred.requestId

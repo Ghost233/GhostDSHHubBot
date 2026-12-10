@@ -251,13 +251,13 @@ export class DeferredRegistry {
     return this.list({ ticketId, status: 'pending' })
   }
 
-  /** Preserve the original question as closed evidence when the human takes over its exact topic item. */
-  retireTopicAnswer(ticketId, requestId) {
+  /** Preserve the exact outstanding decision as closed evidence without executing its action. */
+  retireForTopicHandoff(ticketId, requestId) {
     return this.#write(() => {
       const doc = this.#load(requestId)
-      if (doc?.ticketId !== ticketId || doc.type !== 'answer' || doc.status !== 'pending'
-        || this.#waitingTicket(doc)?.mechanism !== 'topic-analysis') return
+      if (doc?.ticketId !== ticketId || doc.status !== 'pending' || !this.#waitingTicket(doc)) return false
       this.#close(doc, 'cancelled', { kind: 'topic-handoff', reason: '用户已接手原专题事项。', at: this.now() }, this.now())
+      return true
     })
   }
 

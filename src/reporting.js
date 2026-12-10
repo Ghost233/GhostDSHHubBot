@@ -9,7 +9,7 @@
  * 汇报以票面为准: digest and summary lines are built from ticket faces only (stageText 朗读 + report facts
  * stored by tools) — never from session narrative.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { STAGE_TEXT, stageDetail } from './tasks.js'
 import { insertOutbox, updateOutboxRow } from './outbox.js'
 
@@ -19,6 +19,10 @@ export const DIGEST_PREFIX = '[hub-bot 汇报 '
 export const AUTO_SUMMARY_PREFIX = '[hub-bot 定时汇总]'
 /** Stages an auto-summary speaks about: results available or action needed (spec 消息纪律). */
 export const ACTIVE_STAGES = ['queued', 'working', 'person/answer', 'person/confirm', 'person/review', 'blocked']
+
+export function workspaceResultVersion(ticket) {
+  return createHash('sha256').update(JSON.stringify([ticket.id, ticket.round ?? 1, ticket.report])).digest('hex')
+}
 
 /** One digest line for one ticket: id + stageText 朗读 + the stored report facts, four segments when present. */
 export function factLine(ticket) {
@@ -30,11 +34,15 @@ export function factLine(ticket) {
     const tail = sections
       ? '结果：' + sections.result + '；变更：' + sections.changes + '；验证：' + sections.verification + '；风险：' + sections.risks
       : report.summary
-    return head + '｜' + tail + (['local-analysis', 'topic-analysis'].includes(ticket.mechanism) && report.evidence ? '｜证据：' + report.evidence : '')
+    return head + '｜' + tail + (ticket.topicExecutionResult ? '｜执行会话：' + ticket.topicExecutionResult.sessionId : '')
+      + (['local-analysis', 'topic-analysis'].includes(ticket.mechanism) && report.evidence ? '｜证据：' + report.evidence : '')
   }
   // 需要行动的阶段同样带上票面事实 — the mapping lives ONCE in tasks.stageDetail (单一映射源).
   const reason = stageDetail(ticket)
-  return reason ? head + '｜' + reason : head
+  const question = ticket.mechanism === 'topic-analysis' && ticket.stage === 'person/answer'
+    && ticket.deferred?.status === 'pending' && ticket.deferred.requestId
+  return (reason ? head + '｜' + reason : head)
+    + (question ? '｜原生答复：答复 ' + question + '：回复内容' : '')
 }
 
 /** The merged outward message for one owner's wake: header + every fact line. */
@@ -57,10 +65,11 @@ export function recordReportFact(store, ownerId, ticket, { workspaceResult = fal
   const ticketId = local ? ticket.id : null
   const round = ticket.mechanism === 'topic-analysis' ? ticket.round ?? 1 : undefined
   const topicQuestionId = round !== undefined && ticket.stage === 'person/answer' ? ticket.deferred?.requestId : undefined
+  const reviewVersion = local && ticket.stage === 'person/review' && ticket.report?.evidence ? workspaceResultVersion(ticket) : undefined
   const found = store.db.prepare('SELECT value FROM outbox').all()
     .map(readRow)
     .find(row => row.kind === 'digest' && row.state === 'queued' && row.ownerId === ownerId && row.to === to
-      && row.ticketId === ticketId && row.round === round && row.topicQuestionId === topicQuestionId)
+      && row.ticketId === ticketId && row.round === round && row.topicQuestionId === topicQuestionId && row.reviewVersion === reviewVersion)
   if (found) {
     const next = { ...found, bodyLines: [...found.bodyLines, line] }
     updateOutboxRow(store, next) // P1-2 收敛：同一个写者
@@ -70,6 +79,7 @@ export function recordReportFact(store, ownerId, ticket, { workspaceResult = fal
     ticketId, kind: 'digest', ownerId, to,
     ...(round !== undefined && { round }),
     ...(topicQuestionId && { topicQuestionId }),
+    ...(reviewVersion && { reviewVersion }),
     bodyLines: [line], state: 'queued', requestId: 'hub-bot-digest-' + randomUUID(),
   })
 }

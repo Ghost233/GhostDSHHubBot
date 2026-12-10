@@ -11,7 +11,6 @@
  */
 import { isAbsolute } from 'node:path'
 import { DEFAULT_DANGEROUS_PATTERNS, validateDangerousPatterns } from './security.js'
-import { DEFAULT_FEISHU_CREDENTIAL_REF, isFeishuCredentialRef } from './feishu-credentials.js'
 import { validGitHubRepo } from './github-result.js'
 
 /** The configuration keys this plugin understands. Anything else is rejected so typos cannot pass silently. */
@@ -199,7 +198,7 @@ export function resolveConfig(config) {
   if (raw.feishu !== undefined) {
     const rawFeishu = raw.feishu
     if (typeof rawFeishu !== 'object' || rawFeishu === null || Array.isArray(rawFeishu)) {
-      throw new ConfigError('hub-bot config.feishu must be an object { enabled?, botOpenId?, credentialRef? }')
+      throw new ConfigError('hub-bot config.feishu must be an object { enabled?, imSourceId?, workspaceBindings? }')
     }
     for (const key of Object.keys(rawFeishu)) {
       if (!KNOWN_FEISHU_KEYS.has(key)) throw new ConfigError('hub-bot does not know config.feishu key ["' + key + '"]')
@@ -212,18 +211,17 @@ export function resolveConfig(config) {
     if (legacyCredentialKeys.length > 0) {
       throw new ConfigError(
         'hub-bot feishu 凭据迁移：请删掉 config.feishu.' + legacyCredentialKeys.join(' / config.feishu.') +
-        '，将现有应用绑定存入宿主 credentials 的 grant，并用 config.feishu.credentialRef 指向它（默认 ' + DEFAULT_FEISHU_CREDENTIAL_REF + '）。',
+        '，在 DSH 的 Bots 页面绑定已有机器人，并在 config.feishu.imSourceId 填写官方 IM 来源 ID。',
       )
     }
+    // Accept old references while upgrading existing profiles. The official IM service owns all credentials.
     if (rawFeishu.credentialRef !== undefined) {
-      if (!isFeishuCredentialRef(rawFeishu.credentialRef)) {
+      if (typeof rawFeishu.credentialRef !== 'string' || !/^hub-bot[/][a-z][a-z0-9-]*$/.test(rawFeishu.credentialRef)) {
         throw new ConfigError('hub-bot config.feishu.credentialRef must be a hub-bot/<lowercase-id> credential record reference')
       }
-      feishu.credentialRef = rawFeishu.credentialRef
     }
     if (rawFeishu.botOpenId !== undefined) {
       if (typeof rawFeishu.botOpenId !== 'string' || !rawFeishu.botOpenId) throw new ConfigError('hub-bot config.feishu.botOpenId must be a non-empty string')
-      feishu.botOpenId = rawFeishu.botOpenId
     }
     if (rawFeishu.imSourceId !== undefined) {
       if (typeof rawFeishu.imSourceId !== 'string' || !rawFeishu.imSourceId.trim()) throw new ConfigError('hub-bot config.feishu.imSourceId must be a non-empty string')

@@ -28,7 +28,8 @@ export function workspaceGitHubResultTarget(owner, trigger) {
   if (owner?.kind !== 'workspace' || owner.recycled || trigger?.kind !== 'github' || trigger.ownerId !== owner.id
     || source?.kind !== 'github' || source.localOnly !== true || !validGitHubRepo(source.repo)
     || !Number.isSafeInteger(source.objectId) || source.objectId < 1 || !binding
-    || !owner.repositories?.some(repo => repo.name === binding.name && repo.cwd === binding.cwd)) return undefined
+    || !owner.repositories?.some(repo => repo.name === binding.name && repo.cwd === binding.cwd
+      && validGitHubRepo(repo.githubRepo) && repo.githubRepo.toLowerCase() === source.repo.toLowerCase())) return undefined
   const object = githubResultObject(source.url)
   if (sameResultObject({ ...source, itemKind: source.event }, object)) {
     return { ...object, objectId: source.objectId, workspaceBinding: binding }
@@ -45,12 +46,22 @@ export function githubResultRow(store, ticketId, resultVersion) {
   return row && JSON.parse(row.value)
 }
 
+export function rejectedGitHubResult(row) {
+  if (row?.deliveryStatus !== 'failed') return undefined
+  if (row.rejection?.requestNotStarted === true) return row.rejection
+  const legacy = /^GitHub 明确拒绝提交 \(HTTP ([45]\d{2})\)。$/u.exec(row.reason ?? '')
+  const status = row.rejection?.status ?? Number(legacy?.[1])
+  return Number.isInteger(status) && status >= 400 && status < 500 && status !== 408
+    ? row.rejection ?? { status } : undefined
+}
+
 export function readGitHubResultDelivery(store, ticketId, resultVersion) {
   const row = resultVersion && githubResultRow(store, ticketId, resultVersion)
-  if (!row) return undefined
+  if (!row || (['pending', 'draft'].includes(row.deliveryStatus) && !hasGitHubPublicResult(row))) return undefined
   return {
     target: row.target.url, resultVersion: row.resultVersion, state: row.deliveryStatus, draft: row.body,
     ...(row.expiresAt && { expiresAt: row.expiresAt }), ...(row.commentId && { commentId: row.commentId, url: row.url }),
+    ...(rejectedGitHubResult(row) && { canPrepareAgain: true }),
     ...(row.reason && { reason: row.reason }),
   }
 }
@@ -66,20 +77,44 @@ function publicText(text) {
     .replace(/[\\`*_~\[\]]/gu, '\\$&')
 }
 
+export function normalizeGitHubPublicResult(summary, evidence) {
+  if (summary === undefined && (evidence === undefined || (Array.isArray(evidence) && evidence.length === 0))) return undefined
+  const publicLine = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 300
+    && !/[\u0000-\u001f\u007f\u2028\u2029]/u.test(value)
+  if (!publicLine(summary) || !Array.isArray(evidence) || evidence.length < 1 || evidence.length > 5 || !evidence.every(publicLine)) return null
+  return { summary: summary.trim(), evidence: evidence.map(value => value.trim()) }
+}
+
+export function hasGitHubPublicResult(row) {
+  if (row.publicResult === true) return true
+  // Older pending rows can be valid. Keep the formatted conclusion and evidence
+  // when both are present, while retiring the old closure-only placeholder.
+  const [, summary, heading, evidence] = row.body?.split('\n\n') ?? []
+  return Boolean(summary && heading === '公开证据' && evidence?.startsWith('- '))
+}
+
 export function recordGitHubResult(store, ticket, config, publicResult, at) {
   const target = ticket.githubResult?.targets.find(object => object.url === ticket.githubResult.primary)
-  if (!target || githubResultRow(store, ticket.id, ticket.resultVersion)) return
-  const automatic = autoPublishesResult(config, target)
-  const body = ['DSH 已核验并结案。', publicResult?.summary && publicText(publicResult.summary),
-    ...((publicResult?.evidence?.length ?? 0) > 0
-      ? ['公开证据', ...publicResult.evidence.map(value => '- ' + publicText(value))] : []),
-    '工单 ' + ticket.id + ' · 结果版本 `' + ticket.resultVersion + '`'].filter(Boolean).join('\n\n')
-  insertOutbox(store, { kind: GITHUB_RESULT_KIND, state: 'recorded', deliveryStatus: automatic ? 'pending' : 'draft',
+  const content = normalizeGitHubPublicResult(publicResult?.summary, publicResult?.evidence)
+  if (!target || !content) return
+  const previous = githubResultRow(store, ticket.id, ticket.resultVersion)
+  const expired = previous?.deliveryStatus === 'draft' && !(Date.parse(previous.expiresAt) > Date.parse(at))
+  const placeholder = previous && ['pending', 'draft'].includes(previous.deliveryStatus) && !hasGitHubPublicResult(previous)
+  const rejected = rejectedGitHubResult(previous)
+  if (previous && (!sameResultObject(previous.target, target) || (!expired && !placeholder && !rejected))) return
+  const automatic = !rejected && previous?.deliveryStatus !== 'draft' && autoPublishesResult(config, target)
+  const body = ['DSH 已核验并结案。', publicText(content.summary), '公开证据',
+    ...content.evidence.map(value => '- ' + publicText(value)),
+    '工单 ' + ticket.id + ' · 结果版本 `' + ticket.resultVersion + '`'].join('\n\n')
+  const result = { kind: GITHUB_RESULT_KIND, state: 'recorded', deliveryStatus: automatic ? 'pending' : 'draft',
     id: 'out-github-result-' + ticket.id + '-' + ticket.resultVersion, ticketId: ticket.id, ownerId: ticket.owner,
     ownerSessionId: ticket.targetSession, target, resultVersion: ticket.resultVersion,
-    to: 'github-result:' + target.url, body, automatic,
+    to: 'github-result:' + target.url, body, automatic, publicResult: true,
     ...(!automatic && { expiresAt: new Date(Date.parse(at) + CONFIRM_TIMEOUT_MS).toISOString() }),
-  }, () => Date.parse(at))
+  }
+  if (previous) updateOutboxRow(store, { ...result, createdAt: previous.createdAt })
+  else insertOutbox(store, result, () => Date.parse(at))
+  return result
 }
 
 export function supersedeGitHubResult(store, ticket) {

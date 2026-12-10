@@ -206,6 +206,7 @@ export class TimerService {
   #getTicket
   #routeBackground
   #readNativeWatch
+  #recordNativeWatchCase
   #now
   #startedAtMs
   #lateGraceMs
@@ -213,7 +214,7 @@ export class TimerService {
   /** Single-flight guard: concurrent ticks share one pass, so one occurrence can never be double-admitted. */
   #inFlight = null
 
-  constructor({ store, getOwner, getTicket, routeBackground, readNativeWatch, now = Date.now, lateGraceMs = LATE_GRACE_MS, authorizeCreate } = {}) {
+  constructor({ store, getOwner, getTicket, routeBackground, readNativeWatch, recordNativeWatchCase, now = Date.now, lateGraceMs = LATE_GRACE_MS, authorizeCreate } = {}) {
     if (!store || typeof store.db?.prepare !== 'function') {
       throw new TimerError('store-required', 'TimerService: a Store instance is required')
     }
@@ -235,6 +236,7 @@ export class TimerService {
     this.#getTicket = getTicket
     this.#routeBackground = routeBackground
     this.#readNativeWatch = readNativeWatch
+    this.#recordNativeWatchCase = recordNativeWatchCase
     this.#now = now
     this.#startedAtMs = this.#nowMs()
     this.#lateGraceMs = lateGraceMs
@@ -258,7 +260,7 @@ export class TimerService {
     return this.#create(request)
   }
 
-  async createNativeWatch({ ownerId, workspaceId, originSessionId, rpcId, sessionId, everyMinutes, notify, end }, verify) {
+  async createNativeWatch({ ownerId, workspaceId, originSessionId, rpcId, sessionId, everyMinutes, notify, end, topicType, topicSessionId }, verify) {
     const id = 'tmr-watch-' + createHash('sha256').update(JSON.stringify([ownerId, originSessionId, rpcId])).digest('hex')
     const existing = this.get(id)
     if (existing) return existing
@@ -272,7 +274,8 @@ export class TimerService {
     const fireAt = toIso(now + everyMinutes * 60_000)
     if (endsAt && endsAt < fireAt) throw new TimerError('watch-end-too-soon', '结束时间须覆盖至少一次计划检查。')
     return this.get(id) ?? this.#create({ ownerId, createdBy: originSessionId, fireAt, message: '只读观察原生会话 ' + sessionId },
-      { workspaceId, sessionId, originSessionId, rpcId, everyMinutes, notify, endsAt, endOnIdle }, id)
+      { workspaceId, sessionId, originSessionId, rpcId, everyMinutes, notify, endsAt, endOnIdle,
+        ...(topicType && { topicType, topicSessionId }) }, id)
   }
 
   #create({ ownerId, createdBy, fireAt, schedule, message, origin, authorization, notifyAtFire }, watch, id = 'tmr-' + randomUUID()) {
@@ -396,7 +399,8 @@ export class TimerService {
   manageFeishu(id, action, { revision, lastSeq, triggerIds } = {}) {
     if (!['pause', 'resume', 'cancel'].includes(action)) throw new TimerError('timer-action-invalid', 'Invalid timer action.')
     const db = this.#store.db
-    db.exec('BEGIN IMMEDIATE')
+    const ownTransaction = !db.isTransaction
+    if (ownTransaction) db.exec('BEGIN IMMEDIATE')
     try {
       const timer = this.#mustGet(id)
       const binding = timer.feishuManagement?.binding
@@ -410,10 +414,10 @@ export class TimerService {
       const audit = [...(latest.feishuManagement.audit ?? []), { revision, action, at: toIso(this.#nowMs()), triggerIds }]
       const next = this.#write({ ...latest, feishuManagement: { ...latest.feishuManagement, audit,
         binding: { ...latest.feishuManagement.binding, lastSeq } } })
-      db.exec('COMMIT')
+      if (ownTransaction) db.exec('COMMIT')
       return { ...result, timer: this.#view(next, this.#nowMs()) }
     } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK')
+      if (ownTransaction && db.isTransaction) db.exec('ROLLBACK')
       throw error
     }
   }
@@ -673,8 +677,15 @@ export class TimerService {
     const match = fact && (watch.notify === 'any' ? ['pending-input', 'failed'].includes(fact.state) : watch.notify === fact.state)
     const key = match ? (fact.state === 'failed' ? 'failed:' + fact.failureSeq : fact.state) : null
     const previous = watch.alert
-    const continuing = key !== null && previous?.active && previous.key === key
-    const alert = match ? { id: continuing ? previous.id : 'out-' + triggerRef, key, active: true, evidence: fact }
+    const previousTurn = previous?.turnStartSeq
+    const observedTurn = fact?.turnStartSeq
+    const previousBoundary = previousTurn ?? previous?.evidence?.cursor
+    const newPendingTurn = key === 'pending-input' && Number.isSafeInteger(previousBoundary)
+      && Number.isSafeInteger(observedTurn) && observedTurn > previousBoundary
+    const continuing = key !== null && previous?.active && previous.key === key && !newPendingTurn
+    const turnStartSeq = key === 'pending-input' && (continuing && Number.isSafeInteger(previousTurn) ? previousTurn : observedTurn)
+    const alert = match ? { id: continuing ? previous.id : 'out-' + triggerRef, key, active: true, evidence: fact,
+      ...(Number.isSafeInteger(turnStartSeq) && { turnStartSeq }) }
       : previous && { ...previous, active: previous.active && (!fact || fact.state === 'unknown') }
     const nextAt = toIso(Date.parse(source.fireAt) + watch.everyMinutes * 60_000)
     const endReason = fact?.state === 'out-of-scope' ? 'authorization-ended'
@@ -689,14 +700,24 @@ export class TimerService {
         const trigger = { id: triggerRef, kind: 'native-watch', ownerId: timer.ownerId, at,
           source: { ...source, workspaceId: watch.workspaceId, sessionId: watch.sessionId, originSessionId: watch.originSessionId },
           observation: fact, alertId: match ? alert.id : null }
+        if (match && this.#recordNativeWatchCase) {
+          trigger.authorization = { source: 'dsh', actor: 'user', at: timer.createdAt }
+          const ticket = this.#recordNativeWatchCase({ timer, alertId: alert.id, trigger })
+          if (ticket) {
+            alert.ticketId = ticket.id
+            trigger.ticketId = ticket.id
+          }
+        }
         db.prepare('INSERT INTO trigger (id, value, at) VALUES (?, ?, ?)').run(triggerRef, JSON.stringify(trigger), at)
         if (match && !continuing) {
           const evidence = fact.state === 'failed' ? '原生回合失败，事件序号 ' + fact.failureSeq
             : '原生会话待答复，类型 ' + fact.pendingInput.join('、')
           insertOutbox(this.#store, { id: alert.id, kind: 'native-watch-notice', state: 'queued', ownerId: timer.ownerId,
-            triggerId: triggerRef, to: 'session:' + watch.originSessionId, sessionId: watch.originSessionId,
+            triggerId: triggerRef, ...(alert.ticketId && { ticketId: alert.ticketId }),
+            to: 'session:' + watch.originSessionId, sessionId: watch.originSessionId,
             requestId: 'hub-bot-' + alert.id,
-            body: ['原生会话观察异常 · ' + watch.sessionId, evidence, '观察事项 ' + alert.id,
+            body: ['原生会话观察异常 · ' + watch.sessionId, evidence, '观察事项 ' + (alert.ticketId ?? alert.id),
+              ...(alert.ticketId ? ['在原 L2 可使用「接手 ' + alert.ticketId + ' [专题类型键]」。未分配时请指定已确认的专题类型。'] : []),
               '可通过 timer_list 查看计划 ' + timer.id + ' 的最新证据。'].join('\n') }, () => Date.parse(at))
         }
       }
@@ -784,13 +805,16 @@ export class TimerService {
   #delivery(delivery) {
     if (!delivery) return delivery
     const ticket = this.#ticketFor(delivery)
+    const transferred = ticket?.backgroundHandoff
+    const originalAdmission = transferred?.previousDelivery?.state === 'sent' ? transferred.previousDelivery : null
     const current = ticket ? {
       ...delivery,
       ...(ticket.id && { ticketId: ticket.id }),
       stage: ticket.stage,
-      workerSession: ticket.workerSession ?? delivery.workerSession ?? null,
+      workerSession: (originalAdmission ? transferred.previousWorkerSession : ticket.workerSession) ?? delivery.workerSession ?? null,
     } : delivery
     if (delivery.state === 'sent') return current
+    if (originalAdmission) return { ...current, state: 'sent', sentAt: originalAdmission.at }
     if (ticket?.lastDelivery?.state === 'sent') {
       return { ...current, state: 'sent', sentAt: ticket.lastDelivery.at }
     }

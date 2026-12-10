@@ -22,20 +22,22 @@ export function projectTopicMemory(ticketId, result, findOutbox) {
 }
 
 class OpenVikingError extends Error {
-  constructor(status, code) {
+  constructor(status, code, retryAfter) {
     super('OpenViking 请求失败（HTTP ' + status + '）。')
     this.status = status
     this.code = code
+    this.retryAfter = retryAfter
   }
 }
 
 export class OpenVikingMemory {
-  constructor({ store, config, now, apiKey = process.env[API_KEY_ENV], fetchImpl = globalThis.fetch }) {
+  constructor({ store, config, now, sourceRoot, apiKey = process.env[API_KEY_ENV], fetchImpl = globalThis.fetch }) {
     this.store = store
     this.config = config
     this.now = now
     this.apiKey = apiKey
     this.fetch = fetchImpl
+    this.sourceRoot = sourceRoot
   }
 
   get enabled() {
@@ -46,14 +48,33 @@ export class OpenVikingMemory {
     return 'viking://user/' + this.config.userId + '/memories/hub-bot-' + stableKey([workspaceId, topicTypeKey])
   }
 
+  #sourceUrl(ticket, round, resultVersion) {
+    if (![ticket.owner, ticket.id, resultVersion].every(value => typeof value === 'string' && value)
+      || !Number.isSafeInteger(round) || round < 1) return undefined
+    try {
+      const root = this.sourceRoot?.()
+      const url = typeof root === 'string' ? URL.parse(root) : null
+      if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return undefined
+      if (!url.pathname.endsWith('/')) url.pathname += '/'
+      url.searchParams.set('hubBotWorkspace', ticket.owner)
+      url.searchParams.set('hubBotTicket', ticket.id)
+      url.searchParams.set('hubBotRound', String(round))
+      url.searchParams.set('hubBotVersion', resultVersion)
+      return url.href
+    } catch {
+      return undefined
+    }
+  }
+
   record(ticket) {
     const { id, resultVersion, report, topicSessionId, triggerId } = ticket
     if (!this.enabled || !report?.experience) return
     const scope = this.#scope(ticket)
     const uri = scope + '/case-' + stableKey([id, resultVersion]) + '.md'
+    const sourceUrl = this.#sourceUrl(ticket, ticket.round ?? 1, resultVersion)
     const body = JSON.stringify({
       ticketId: id, round: ticket.round ?? 1, resultVersion,
-      source: { sessionId: topicSessionId, triggerId },
+      source: { sessionId: topicSessionId, triggerId, ...(sourceUrl && { url: sourceUrl }) },
       experience: report.experience,
     }, null, 2)
     // Store the fixed destination and data with the acceptance. A config change cannot retarget it.
@@ -73,12 +94,17 @@ export class OpenVikingMemory {
         ...(body === undefined ? { method: 'GET' } : { method: 'POST', body: JSON.stringify(body) }),
       })
       envelope = await response.json()
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted()
-      throw new Error('OpenViking 应答待核实。')
+      const causes = Array.isArray(error?.cause?.errors) ? error.cause.errors : [error?.cause]
+      if (!response && causes.length && causes.every(cause => cause?.code === 'ECONNREFUSED' && cause.syscall === 'connect')) {
+        throw Object.assign(new Error('OpenViking 连接被拒绝，请求尚未提交。'), { requestNotStarted: true })
+      }
+      // A gateway can reject a write with an HTTP status and no JSON body.
+      if (!response || response.ok) throw new Error('OpenViking 应答待核实。')
     }
     if (!response.ok || envelope?.status !== 'ok' || !Object.hasOwn(envelope, 'result')) {
-      throw new OpenVikingError(response.status, envelope?.error?.code)
+      throw new OpenVikingError(response.status, envelope?.error?.code, response.headers.get('retry-after'))
     }
     return envelope.result
   }
@@ -166,6 +192,18 @@ export class OpenVikingMemory {
       }
       return PENDING
     } catch (error) {
+      if (initial.memoryStatus === 'queued' && error.requestNotStarted === true) {
+        save({ memoryStatus: 'queued' })
+        return PENDING
+      }
+      if (initial.memoryStatus === 'queued' && error.status === 429) {
+        // An explicit rejection never admitted the batch, so a restart may retry the same conditional write.
+        save({ memoryStatus: 'queued' })
+        const seconds = Number(error.retryAfter)
+        const retryMs = error.retryAfter && Number.isFinite(seconds) ? seconds * 1000
+          : Date.parse(error.retryAfter) - Date.parse(this.now())
+        return { postponeMs: Number.isFinite(retryMs) ? Math.max(1000, retryMs) : 30_000 }
+      }
       if (initial.memoryStatus === 'queued' && [400, 401, 403, 405, 422].includes(error.status)) return fail()
       return PENDING
     }
@@ -184,7 +222,18 @@ export class OpenVikingMemory {
       if (!stored) continue
       const row = JSON.parse(String(stored.value))
       const saved = await this.#read(uri, signal)
-      if (typeof saved === 'string' && saved.trim() === row.body) matches.push({ ...JSON.parse(row.body), uri })
+      if (typeof saved !== 'string' || saved.trim() !== row.body) continue
+      const entry = JSON.parse(row.body)
+      const { url: _oldUrl, ...source } = entry.source ?? {}
+      const storedTicket = this.store.db.prepare('SELECT value FROM ticket WHERE id = ?').get(entry.ticketId)
+      const original = storedTicket && JSON.parse(String(storedTicket.value))
+      const accepted = original && (original.round === entry.round && original.resultVersion === entry.resultVersion
+        || original.roundHistory?.some(round => round.round === entry.round && round.resultVersion === entry.resultVersion))
+      const sourceUrl = accepted && original.workspaceId === ticket.workspaceId && original.topicTypeKey === ticket.topicTypeKey
+        && original.topicSessionId === source.sessionId && original.triggerId === source.triggerId
+        && row.ticketId === entry.ticketId && row.round === entry.round && row.resultVersion === entry.resultVersion
+        ? this.#sourceUrl(original, entry.round, entry.resultVersion) : undefined
+      matches.push({ ...entry, source: { ...source, ...(sourceUrl && { url: sourceUrl }) }, uri })
     }
     return matches
   }
